@@ -7,19 +7,24 @@
 //! - error:    `{"id":"1","ok":false,"error":"..."}`
 //! - push:     `{"event":"state_changed","state":<StateSnapshot>}`
 //!
-//! Métodos: `status`, `load_track`, `play`, `pause`, `set_bpm`,
-//! `set_gain` (alias `set_volume` de la UI), `set_eq`, `set_crossfader`,
-//! `cue`, `sync`,
+//! Métodos: `status`, `load_track` (alias `library_load`), `play`, `pause`,
+//! `set_bpm`, `set_gain` (alias `set_volume` de la UI), `set_eq`,
+//! `set_crossfader`, `cue`, `sync`,
 //! `youtube_import` (metadatos de playlist vía API oficial),
-//! `project_open` (abre un manifiesto `.jsmx` y sus `.mix`).
-//! Los controles tipo Mixxx (`gain`, `eq`, `crossfader`, `cue`) viajan en cada
-//! snapshot con `#[serde(default)]`, por lo que snapshots antiguos siguen
-//! siendo válidos al deserializarse.
+//! `project_open` (abre un manifiesto `.jsmx` y sus `.mix`),
+//! `settings_get`, `settings_set` (`{key,value}` o los campos de la UI;
+//! incluye los flags `quantize`/`autoplay`/`vinyl_mode`),
+//! `library_scan` (carpeta local → pistas con metadatos y BPM estimado;
+//! `limit` opcional, 200 por defecto, y 50 MiB máximos por archivo para
+//! decodificar; los grandes se devuelven con `analysis: "skipped_large_file"`).
+//! Los controles tipo Mixxx (`gain`, `eq`, `crossfader`, `cue`) y `settings`
+//! viajan en cada snapshot con `#[serde(default)]`, por lo que snapshots
+//! antiguos siguen siendo válidos al deserializarse.
 //! El transporte usa `std::net::TcpListener` y un hilo por conexión; no hay
 //! dependencias de async runtime. El push lo emite un hilo de eventos único
 //! que escribe en los sockets registrados y descarta los que ya murieron.
 
-use juicy_core::{AppState, EqBand};
+use juicy_core::{AppState, EqBand, Settings};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -245,7 +250,7 @@ fn dispatch(
 ) -> Result<(Value, Option<String>), String> {
     match method {
         "status" => Ok((snapshot_value(state)?, None)),
-        "load_track" => {
+        "load_track" | "library_load" => {
             let deck = parse_deck(params)?;
             let path = params
                 .get("path")
@@ -361,6 +366,72 @@ fn dispatch(
                 None,
             ))
         }
+        "settings_get" => {
+            let settings = serde_json::to_value(state.settings())
+                .map_err(|e| format!("no se pudo serializar la configuración: {e}"))?;
+            Ok((settings, None))
+        }
+        "settings_set" => {
+            let mut settings = state.settings();
+            if let Some(key) = params.get("key").and_then(Value::as_str) {
+                let value = params
+                    .get("value")
+                    .ok_or_else(|| "value requerido junto a key".to_string())?;
+                apply_setting(&mut settings, key, value)?;
+            } else {
+                // Compatibilidad con la UI: envía todos los campos a la vez.
+                let mut applied = false;
+                for key in SETTING_INPUT_KEYS {
+                    if let Some(value) = params.get(*key) {
+                        apply_setting(&mut settings, key, value)?;
+                        applied = true;
+                    }
+                }
+                if !applied {
+                    return Err(format!(
+                        "key/value o alguno de {} requerido",
+                        SETTING_KEYS.join(", ")
+                    ));
+                }
+            }
+            // Solo se refleja en memoria si se pudo persistir en disco.
+            settings.save()?;
+            state.set_settings(settings.clone())?;
+            let result = serde_json::to_value(&settings)
+                .map_err(|e| format!("no se pudo serializar la configuración: {e}"))?;
+            changed_with_result(state, result)
+        }
+        "library_scan" => {
+            let path = params
+                .get("path")
+                .and_then(Value::as_str)
+                .ok_or_else(|| "path requerido (carpeta a escanear)".to_string())?;
+            if path.trim().is_empty() {
+                return Err("path no puede estar vacío".to_string());
+            }
+            let limit = match params.get("limit") {
+                None => juicy_library::DEFAULT_SCAN_LIMIT,
+                Some(value) => {
+                    let raw = value
+                        .as_u64()
+                        .filter(|raw| *raw <= usize::MAX as u64)
+                        .ok_or_else(|| "limit debe ser un entero positivo".to_string())?;
+                    let limit = raw as usize;
+                    if limit == 0 {
+                        return Err("limit debe ser al menos 1".to_string());
+                    }
+                    limit
+                }
+            };
+            let options = juicy_library::ScanOptions {
+                limit,
+                ..juicy_library::ScanOptions::default()
+            };
+            let tracks = juicy_library::scan_directory_with_options(path, options)?;
+            let result = serde_json::to_value(tracks)
+                .map_err(|e| format!("no se pudieron serializar las pistas: {e}"))?;
+            Ok((result, None))
+        }
         other => Err(format!("method desconocido: {other}")),
     }
 }
@@ -375,11 +446,112 @@ fn snapshot_value(state: &AppState) -> Result<Value, String> {
 /// sea `Clone` y mantiene respuesta y push exactamente sobre el mismo estado.
 fn changed(state: &AppState) -> Result<(Value, Option<String>), String> {
     let snapshot = snapshot_value(state)?;
-    let push = json!({ "event": "state_changed", "state": snapshot });
+    changed_with_result(state, snapshot)
+}
+
+/// Igual que [`changed`] pero con un resultado distinto del snapshot (por
+/// ejemplo la configuración devuelta por `settings_set`). El push sigue
+/// llevando el snapshot completo.
+fn changed_with_result(state: &AppState, result: Value) -> Result<(Value, Option<String>), String> {
+    let push = json!({ "event": "state_changed", "state": snapshot_value(state)? });
     let mut line = serde_json::to_string(&push)
         .map_err(|e| format!("no se pudo serializar el evento: {e}"))?;
     line.push('\n');
-    Ok((snapshot, Some(line)))
+    Ok((result, Some(line)))
+}
+
+/// Claves aceptadas por `settings_set` (en forma `key/value` o a la vez).
+const SETTING_KEYS: &[&str] = &[
+    "bridge_host",
+    "bridge_port",
+    "audio_latency_ms",
+    "theme_seed",
+    "last_project",
+    "quantize",
+    "autoplay",
+    "vinyl_mode",
+];
+
+/// Alias de la UI admitidos cuando `settings_set` envía todos los campos.
+const SETTING_INPUT_KEYS: &[&str] = &[
+    "bridge_host",
+    "host",
+    "bridge_port",
+    "port",
+    "audio_latency_ms",
+    "latency_ms",
+    "latency",
+    "theme_seed",
+    "last_project",
+    "quantize",
+    "autoplay",
+    "vinyl_mode",
+];
+
+/// Aplica un campo de configuración, aceptando los alias que usa la UI.
+fn apply_setting(settings: &mut Settings, key: &str, value: &Value) -> Result<(), String> {
+    match key {
+        "bridge_host" | "host" => {
+            settings.bridge_host = parse_string(value, "bridge_host")?;
+        }
+        "bridge_port" | "port" => {
+            let port = value
+                .as_u64()
+                .filter(|port| *port <= u64::from(u16::MAX))
+                .ok_or_else(|| "bridge_port debe ser un entero entre 1 y 65535".to_string())?;
+            settings.bridge_port = port as u16;
+        }
+        "audio_latency_ms" | "latency_ms" | "latency" => {
+            let latency = value
+                .as_u64()
+                .filter(|latency| *latency <= u64::from(u32::MAX))
+                .ok_or_else(|| "audio_latency_ms debe ser un entero".to_string())?;
+            settings.audio_latency_ms = latency as u32;
+        }
+        "theme_seed" => {
+            settings.theme_seed = parse_optional_string(value, "theme_seed")?;
+        }
+        "last_project" => {
+            settings.last_project = parse_optional_string(value, "last_project")?;
+        }
+        "quantize" => {
+            settings.quantize = parse_bool(value, "quantize")?;
+        }
+        "autoplay" => {
+            settings.autoplay = parse_bool(value, "autoplay")?;
+        }
+        "vinyl_mode" => {
+            settings.vinyl_mode = parse_bool(value, "vinyl_mode")?;
+        }
+        other => {
+            return Err(format!(
+                "configuración desconocida: {other} ({} )",
+                SETTING_KEYS.join(", ")
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn parse_string(value: &Value, name: &str) -> Result<String, String> {
+    value
+        .as_str()
+        .map(str::to_string)
+        .ok_or_else(|| format!("{name} debe ser una cadena"))
+}
+
+fn parse_optional_string(value: &Value, name: &str) -> Result<Option<String>, String> {
+    if value.is_null() {
+        Ok(None)
+    } else {
+        parse_string(value, name).map(Some)
+    }
+}
+
+fn parse_bool(value: &Value, name: &str) -> Result<bool, String> {
+    value
+        .as_bool()
+        .ok_or_else(|| format!("{name} debe ser un booleano"))
 }
 
 /// Control normalizado `[0, 1]`. El rango lo valida `AppState`, aquí solo se

@@ -1,11 +1,13 @@
 pub mod audio;
 pub mod controller;
 pub mod event;
+pub mod settings;
 pub mod state;
 
 pub use audio::{AudioBackend, AudioConfig, AudioEngine, AudioStatus};
 pub use controller::{ControlAction, ControllerMapping, MidiMessage, MinimalMapping};
 pub use event::{Event, EventBus};
+pub use settings::Settings;
 pub use state::{
     AppState, DeckState, EqBand, EqState, StateSnapshot, DEFAULT_BPM, MAX_BPM, MIN_BPM,
 };

@@ -2,8 +2,11 @@ import 'package:flutter/material.dart';
 
 import 'features/ai/ai_panel.dart';
 import 'features/decks/deck_page.dart';
+import 'features/library/local_library_page.dart';
 import 'features/library/ytmusic_page.dart';
 import 'features/mcp/mcp_status.dart';
+import 'features/projects/projects_page.dart';
+import 'features/settings/settings_page.dart';
 import 'services/bridge.dart';
 import 'theme.dart';
 
@@ -54,6 +57,15 @@ class _JuicyHomePageState extends State<JuicyHomePage> {
           AiPanel(bridge: widget.bridge),
           McpStatusPage(bridge: widget.bridge),
           YtMusicPage(),
+          SettingsPage(bridge: widget.bridge),
+          LocalLibraryPage(
+            bridge: widget.bridge,
+            onLoaded: () => setState(() => _selected = 0),
+          ),
+          ProjectsPage(
+            bridge: widget.bridge,
+            onLoaded: () => setState(() => _selected = 0),
+          ),
         ],
       ),
       bottomNavigationBar: NavigationBar(
@@ -79,6 +91,21 @@ class _JuicyHomePageState extends State<JuicyHomePage> {
             icon: Icon(Icons.music_note_outlined),
             selectedIcon: Icon(Icons.music_note),
             label: 'YT Music',
+          ),
+          const NavigationDestination(
+            icon: Icon(Icons.settings_outlined),
+            selectedIcon: Icon(Icons.settings),
+            label: 'Ajustes',
+          ),
+          const NavigationDestination(
+            icon: Icon(Icons.library_music_outlined),
+            selectedIcon: Icon(Icons.library_music),
+            label: 'Biblioteca',
+          ),
+          const NavigationDestination(
+            icon: Icon(Icons.folder_open_outlined),
+            selectedIcon: Icon(Icons.folder_open),
+            label: 'Proyectos',
           ),
         ],
       ),

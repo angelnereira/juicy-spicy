@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
 
-use crate::{Event, EventBus};
+use crate::{Event, EventBus, Settings};
 
 /// BPM asignado a un deck recién creado.
 pub const DEFAULT_BPM: f64 = 128.0;
@@ -131,10 +131,14 @@ pub struct StateSnapshot {
     pub audio: String,
     /// Crossfader global en `[0, 1]` (por defecto `0.5`, centro).
     pub crossfader: f64,
+    /// Preferencias persistentes (por defecto si faltan en un snapshot viejo).
+    #[serde(default)]
+    pub settings: Settings,
 }
 
 /// Deserialización compatible con snapshots anteriores: los campos nuevos
-/// (`crossfader` y los de cada deck) usan su valor por defecto si faltan.
+/// (`crossfader`, `settings` y los de cada deck) usan su valor por defecto
+/// si faltan.
 /// `product` es una constante del contrato, no un dato del snapshot.
 impl<'de> Deserialize<'de> for StateSnapshot {
     fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
@@ -149,6 +153,8 @@ impl<'de> Deserialize<'de> for StateSnapshot {
             audio: String,
             #[serde(default = "default_crossfader")]
             crossfader: f64,
+            #[serde(default)]
+            settings: Settings,
         }
 
         let wire = Wire::deserialize(deserializer)?;
@@ -157,6 +163,7 @@ impl<'de> Deserialize<'de> for StateSnapshot {
             decks: wire.decks,
             audio: wire.audio,
             crossfader: wire.crossfader,
+            settings: wire.settings,
         })
     }
 }
@@ -166,6 +173,7 @@ struct Inner {
     decks: Vec<DeckState>,
     audio: String,
     crossfader: f64,
+    settings: Settings,
 }
 
 impl Default for Inner {
@@ -175,6 +183,8 @@ impl Default for Inner {
             decks: vec![DeckState::new(1)],
             audio: AUDIO_STOPPED.to_string(),
             crossfader: default_crossfader(),
+            // El daemon carga el archivo al arrancar; aquí no hay E/S.
+            settings: Settings::default(),
         }
     }
 }
@@ -200,6 +210,7 @@ impl AppState {
                 decks: (1..=count).map(DeckState::new).collect(),
                 audio: AUDIO_STOPPED.to_string(),
                 crossfader: default_crossfader(),
+                settings: Settings::default(),
             })),
             events: Arc::new(EventBus::new()),
         }
@@ -213,6 +224,7 @@ impl AppState {
             decks: inner.decks.clone(),
             audio: inner.audio.clone(),
             crossfader: inner.crossfader,
+            settings: inner.settings.clone(),
         }
     }
 
@@ -320,6 +332,27 @@ impl AppState {
         Ok(())
     }
 
+    /// Copia de las preferencias persistentes actuales.
+    pub fn settings(&self) -> Settings {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .settings
+            .clone()
+    }
+
+    /// Reemplaza las preferencias en memoria y emite `SettingsChanged`.
+    /// La persistencia en disco la hace quien llama (`Settings::save`).
+    pub fn set_settings(&self, settings: Settings) -> Result<(), String> {
+        settings.validate()?;
+        {
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            inner.settings = settings.clone();
+        }
+        self.events.emit(Event::SettingsChanged { settings });
+        Ok(())
+    }
+
     /// Vuelve al inicio de la pista (`position_frames = 0`).
     ///
     /// Elección documentada: NO cambia `playing`. En Mixxx, `cue` mientras se
@@ -402,7 +435,7 @@ mod tests {
         let json = serde_json::to_string(&AppState::new().snapshot()).unwrap();
         assert_eq!(
             json,
-            r#"{"product":"juicy-spicy","decks":[{"id":1,"bpm":128.0,"playing":false,"track":null,"gain":1.0,"eq":{"low":1.0,"mid":1.0,"high":1.0},"position_frames":0}],"audio":"stopped","crossfader":0.5}"#
+            r#"{"product":"juicy-spicy","decks":[{"id":1,"bpm":128.0,"playing":false,"track":null,"gain":1.0,"eq":{"low":1.0,"mid":1.0,"high":1.0},"position_frames":0}],"audio":"stopped","crossfader":0.5,"settings":{"bridge_host":"127.0.0.1","bridge_port":8787,"audio_latency_ms":20,"theme_seed":null,"last_project":null,"quantize":true,"autoplay":false,"vinyl_mode":false}}"#
         );
     }
 
@@ -419,6 +452,31 @@ mod tests {
         let minimal: StateSnapshot = serde_json::from_str("{}").unwrap();
         assert!(minimal.decks.is_empty());
         assert_eq!(minimal.audio, "stopped");
+        assert_eq!(minimal.settings, Settings::default());
+    }
+
+    #[test]
+    fn settings_are_shared_and_emitted() {
+        let state = AppState::with_decks(2);
+        let clone = state.clone();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&seen);
+        state.events().subscribe(move |event| sink.lock().unwrap().push(event.clone()));
+
+        let mut settings = Settings::default();
+        settings.bridge_port = 9001;
+        settings.last_project = Some("projects/demo.jsmx".to_string());
+        clone.set_settings(settings.clone()).unwrap();
+
+        assert_eq!(state.settings(), settings);
+        assert_eq!(state.snapshot().settings, settings);
+        assert_eq!(
+            seen.lock().unwrap().as_slice(),
+            &[Event::SettingsChanged { settings: settings.clone() }]
+        );
+
+        settings.bridge_port = 0;
+        assert!(state.set_settings(settings).is_err());
     }
 
     #[test]

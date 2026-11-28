@@ -10,7 +10,7 @@
 
 use juicy_audio::{CpalBackend, WavData};
 use juicy_bridge::serve;
-use juicy_core::{AppState, AudioBackend, AudioConfig};
+use juicy_core::{AppState, AudioBackend, AudioConfig, Settings};
 
 const DEFAULT_HOST: &str = "127.0.0.1";
 const DEFAULT_PORT: u16 = 8787;
@@ -69,6 +69,12 @@ fn run() -> Result<(), String> {
     // Dos decks reales en runtime: el snapshot de `status` devuelve siempre
     // los decks con ids 1 y 2, incluso sin `--demo`.
     let state = AppState::with_decks(2);
+    match Settings::load() {
+        Ok(settings) => state.set_settings(settings)?,
+        Err(error) => eprintln!(
+            "juicy-bridge: no se pudo cargar la configuración ({error}); se usan los valores por defecto"
+        ),
+    }
 
     // Se mantienen vivos durante el serve: al caer los backends se detendría
     // la reproducción del demo.

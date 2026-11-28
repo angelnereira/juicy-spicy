@@ -4,7 +4,10 @@ import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:juicy_spicy/app.dart';
 import 'package:juicy_spicy/features/decks/deck_page.dart';
+import 'package:juicy_spicy/features/library/local_library_page.dart';
 import 'package:juicy_spicy/features/library/ytmusic_page.dart';
+import 'package:juicy_spicy/features/projects/projects_page.dart';
+import 'package:juicy_spicy/features/settings/settings_page.dart';
 import 'package:juicy_spicy/services/bridge.dart';
 import 'package:juicy_spicy/services/ytmusic.dart';
 import 'package:juicy_spicy/theme.dart';
@@ -234,6 +237,73 @@ void main() {
 
     expect(service.status, YtMusicStatus.error);
     expect(find.textContaining('sin token'), findsOneWidget);
+  });
+
+  testWidgets('Ajustes lee settings_get y envía settings_set al guardar',
+      (tester) async {
+    final semantics = tester.ensureSemantics();
+    final fake = FakeBridge(
+      state: <String, dynamic>{
+        'host': '127.0.0.1',
+        'port': 8787,
+        'audio_latency_ms': 12,
+        'last_project': kDefaultProjectPath,
+        'youtube_oauth': <String, dynamic>{'configured': false},
+      },
+    );
+    await tester.pumpWidget(wrap(SettingsPage(bridge: fake)));
+    await tester.pumpAndSettle();
+
+    expect(fake.methods, contains('settings_get'));
+    expect(find.text('no configurado'), findsOneWidget);
+
+    expect(find.bySemanticsLabel('settings-save'), findsOneWidget);
+    await tester.tap(find.byKey(const Key('settings-save')));
+    await tester.pumpAndSettle();
+
+    final calls = fake.callsTo('settings_set');
+    expect(calls, hasLength(1));
+    expect(calls.single.params?['host'], '127.0.0.1');
+    expect(calls.single.params?['bridge_host'], '127.0.0.1');
+    expect(calls.single.params?['port'], 8787);
+    expect(calls.single.params?['bridge_port'], 8787);
+    expect(calls.single.params?['audio_latency_ms'], 12);
+    expect(calls.single.params?['last_project'], kDefaultProjectPath);
+    semantics.dispose();
+  });
+
+  testWidgets('Biblioteca envía library_scan con la ruta de la carpeta',
+      (tester) async {
+    final semantics = tester.ensureSemantics();
+    final fake = FakeBridge();
+    await tester.pumpWidget(wrap(LocalLibraryPage(bridge: fake)));
+    await tester.pumpAndSettle();
+
+    expect(find.bySemanticsLabel('library-scan'), findsOneWidget);
+    await tester.tap(find.byKey(const Key('library-scan')));
+    await tester.pumpAndSettle();
+
+    final calls = fake.callsTo('library_scan');
+    expect(calls, hasLength(1));
+    expect(calls.single.params?['path'], kDefaultLibraryPath);
+    semantics.dispose();
+  });
+
+  testWidgets('Proyectos envía project_open con la ruta del .jsmx',
+      (tester) async {
+    final semantics = tester.ensureSemantics();
+    final fake = FakeBridge();
+    await tester.pumpWidget(wrap(ProjectsPage(bridge: fake)));
+    await tester.pumpAndSettle();
+
+    expect(find.bySemanticsLabel('project-open'), findsOneWidget);
+    await tester.tap(find.byKey(const Key('project-open')));
+    await tester.pumpAndSettle();
+
+    final calls = fake.callsTo('project_open');
+    expect(calls, hasLength(1));
+    expect(calls.single.params?['path'], kDefaultProjectPath);
+    semantics.dispose();
   });
 }
 

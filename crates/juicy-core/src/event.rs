@@ -18,6 +18,8 @@ pub enum Event {
     DeckCued { deck: u8, position_frames: u64 },
     /// `sync`: el BPM del deck se igualó al del otro deck.
     DeckSynced { deck: u8, bpm: f64 },
+    /// Preferencias persistentes actualizadas.
+    SettingsChanged { settings: crate::Settings },
     ControllerConnected { name: String },
     ControllerDisconnected { name: String },
     AudioStarted { sample_rate: u32 },

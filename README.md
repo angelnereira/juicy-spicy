@@ -4,6 +4,19 @@ Producto **nuevo** (no fork de Mixxx; no reutiliza su código GPL; licencia MIT)
 App de DJ con núcleo Rust, interfaz Flutter Material 3, audio real, puente local
 para la UI, servidor MCP y una integración de metadatos con YouTube Music.
 
+## Estado: M1 + M2 funcionales
+
+**M2:** ajustes persistentes (`quantize`, `autoplay`, `vinyl_mode`, host/puerto,
+latencia, último proyecto), importador de carpeta local con tags (lofty) y
+análisis de energía/BPM para WAV, y pestañas de Ajustes / Biblioteca /
+Proyectos en la UI. Base MIDI para DDJ-SB2 en `juicy-midi` (mapping completo
+pendiente de verificación física).
+
+Límite actual: **los MP3 se importan y cargan en los decks, pero el motor de
+audio solo decodifica WAV**; la reproducción de MP3 requiere añadir un decoder
+(siguiente corte). El BPM estimado aparece solo para WAV; para MP3 queda `null`
+con `analysis: metadata_only`.
+
 ## Estado: M1 funcional
 
 - Audio real con **CPAL + hound** (WAV PCM16, bucle, ganancia atómica).

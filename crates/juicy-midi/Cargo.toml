@@ -1,0 +1,18 @@
+[package]
+name = "juicy-midi"
+description = "Integración base de MIDI (ALSA sequencer) para juicy-spicy: puertos, eventos y mapping a intents"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[lib]
+name = "juicy_midi"
+path = "src/lib.rs"
+
+[[bin]]
+name = "juicy-midi"
+path = "src/main.rs"
+
+[dependencies]
+alsa = "0.9.1"
