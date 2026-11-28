@@ -4,6 +4,8 @@ use std::sync::{Arc, Mutex};
 pub enum Event {
     DeckBpmChanged { deck: u8, bpm: f64 },
     DeckPlaybackChanged { deck: u8, playing: bool },
+    /// Emitido por `AppState::set_track` al cargar/cambiar la pista de un deck.
+    DeckTrackChanged { deck: u8, path: String },
     ControllerConnected { name: String },
     ControllerDisconnected { name: String },
     AudioStarted { sample_rate: u32 },

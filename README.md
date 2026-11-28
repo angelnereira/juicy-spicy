@@ -1,63 +1,101 @@
 # juicy-spicy
 
-App de DJ **nueva**, inspirada en la idea de Mixxx pero **sin reutilizar su código**
-(Mixxx es GPL; este proyecto es MIT). El objetivo es una versión renovada con un
-núcleo en Rust, interfaz Flutter y foco en integraciones con APIs de IA y MCP.
+Producto **nuevo** (no fork de Mixxx; no reutiliza su código GPL; licencia MIT).
+App de DJ con núcleo Rust, interfaz Flutter Material 3, audio real, puente local
+para la UI, servidor MCP y una integración de metadatos con YouTube Music.
 
-## Estado
+## Estado: M1 funcional
 
-Scaffold ejecutable (v0.1.0). Incluye motor de dominio, proveedor de IA mock y
-servidor MCP por stdio con tres herramientas reales.
+- Audio real con **CPAL + hound** (WAV PCM16, bucle, ganancia atómica).
+- `AppState` compartido con mutabilidad interior y bus de eventos.
+- Puente TCP `127.0.0.1:8787` (JSON por línea) entre Rust y Flutter.
+- Servidor MCP stdio que reenvía herramientas al daemon.
+- Formato propio: playlists `.mix` y proyecto `.jsmx`.
+- YouTube Music: importación de **metadatos** vía YouTube Data API v3.
 
 ## Arquitectura
 
 ```
 crates/
-  juicy-core   eventos, audio (contrato), controladores MIDI, estado
-  juicy-ai     trait AiProvider + MockProvider (sin secretos en el núcleo)
-  juicy-mcp    servidor MCP JSON-RPC por stdio
-apps/juicy_spicy_flutter   UI Material 3 (Decks / IA / MCP)
-docs/adr       decisiones de arquitectura
-assets/logo    identidad visual (SVG fuente + PNG 512x512)
+  juicy-core      estado, eventos, contrato de audio, mappings
+  juicy-audio     WavData (hound) + CpalBackend
+  juicy-bridge    daemon TCP + CLI (--demo)
+  juicy-mcp       servidor MCP stdio -> daemon
+  juicy-ai        trait AiProvider + MockProvider
+  juicy-ytmusic   OAuth Google + sync de playlist (solo metadatos)
+  juicy-format    formato .mix / .jsmx
+apps/juicy_spicy_flutter   UI Material 3 (Decks / IA / MCP / YT Music)
+projects/         juicy-spicy.jsmx + playlists/juicy-spicy.mix
+docs/adr          decisiones de arquitectura
+assets/logo       logo vectorial (SVG) + PNG
 ```
 
-## Arranque rápido
+## Arranque
 
 ```bash
-# Rust: pruebas y servidor MCP
+# Instalación local ya realizada:
+~/.local/bin/juicy-spicy          # levanta el daemon con --demo si hace falta y abre la app
+
+# Desarrollo:
+cd /path/to/juicy-spicy
 cargo test --workspace --offline
-cargo run -p juicy-mcp
-
-# Flutter
-cd apps/juicy_spicy_flutter
-flutter pub get
-flutter analyze
-flutter test
-flutter run
+cargo run -p juicy-bridge --offline -- --port 8787 --demo
+cargo run -p juicy-mcp --offline -- --port 8787
+cd apps/juicy_spicy_flutter && flutter analyze && flutter test && flutter run
 ```
 
-El servidor MCP habla por stdin/stdout, una petición JSON-RPC por línea:
+El launcher instala la app en `~/.local/share/juicy-spicy/app` y registra
+`juicy-spicy.desktop` en el menú. La ventana se conecta sola al daemon.
 
-```json
-{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}
+## MCP (7 herramientas)
+
+`juicy.status`, `juicy.deck.set_bpm`, `juicy.deck.play`,
+`juicy.deck.load_track`, `juicy.youtube.import`, `juicy.project.open`,
+`juicy.ai.complete`. Protocolo: JSON-RPC por línea en stdin/stdout; ver
+`examples/mcp-config.json`.
+
+## Formato propio
+
+- `.mix` — playlist (`format: juicy-mix`, versión 1): nombre, `source_url`,
+  `playlist_id` y tracks.
+- `.jsmx` — manifiesto del proyecto (`format: juicy-spicy-project`): `entry` y
+  lista de `.mix`, con rutas relativas al directorio del proyecto.
+- Ejemplo: `projects/juicy-spicy.jsmx` → `projects/playlists/juicy-spicy.mix`
+  (Dancehall Planet, `PLVP5zzarzgLw`). Ver `docs/FORMATO-PROYECTO.md`.
+
+```bash
+cargo run -p juicy-format --offline -- show projects/juicy-spicy.jsmx
 ```
 
-## Herramientas MCP
+## YouTube Music
 
-| Herramienta | Descripción |
-|---|---|
-| `juicy.status` | producto, número de decks y estado de audio |
-| `juicy.deck.set_bpm` | ajusta BPM (deck 1-2, 60-200) |
-| `juicy.ai.complete` | completa un prompt con el proveedor configurado |
+Solo **metadatos** mediante la API oficial; no se descarga ni extrae audio ni
+streams. La reproducción en juicy-spicy usa archivos locales del usuario.
 
-Ejemplo de configuración para un cliente MCP: `examples/mcp-config.json`.
+```bash
+export YOUTUBE_CLIENT_ID=...      # Google Cloud Console
+export YOUTUBE_CLIENT_SECRET=...  # nunca en el repo ni en logs
+cargo run -p juicy-ytmusic --offline -- auth
+cargo run -p juicy-ytmusic --offline -- sync \
+  --url 'https://music.youtube.com/playlist?list=PLVP5zzarzgLw&si=3T29MGOtmv5Khe1Z&drli=1'
+```
 
-## Seguridad y límites
+El token se guarda fuera del repo con permisos 0600. Ver
+`docs/YOUTUBE-MUSIC.md`.
 
-- El núcleo no guarda credenciales: los proveedores reales se inyectan detrás de `AiProvider`.
-- Sin ejecución de gasto, pagos ni cambios regulatorios sin aprobación humana.
-- Los ADR registran alternativas y consecuencias: `docs/adr/`.
+## Verificación
+
+- `cargo test --workspace --offline`: 43 pruebas, 0 fallos.
+- `flutter analyze`: sin issues. `flutter test`: 6/6.
+- `python3 scripts/e2e_m1.py --port 8787`: **10/10 PASS**, incluye cruce
+  bloqueante `bpm_MCP == bpm_daemon == 132.0`. Ver `docs/M1-verificacion.md`.
+
+## Seguridad
+
+Sin secretos en el repositorio ni en logs. Sin gasto, pagos ni cambios
+regulatorios sin aprobación humana. ADR en estado *Propuesto* hasta aprobación
+humana. Runbook y rollback en `docs/runbook-m1.md`.
 
 ## Licencia
 
-MIT. No se copió código de Mixxx; solo se toma inspiración conceptual del dominio DJ.
+MIT. No se copió código de Mixxx; solo inspiración conceptual del dominio DJ.

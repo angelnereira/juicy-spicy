@@ -38,6 +38,21 @@ pub enum AudioStatus {
 pub trait AudioBackend {
     fn open(&mut self, config: &AudioConfig) -> Result<(), String>;
     fn close(&mut self) -> Result<(), String>;
+
+    /// Reanuda la reproducción si el backend la soporta. No-op por defecto.
+    fn play(&mut self) -> Result<(), String> {
+        Ok(())
+    }
+
+    /// Pausa la reproducción si el backend la soporta. No-op por defecto.
+    fn pause(&mut self) -> Result<(), String> {
+        Ok(())
+    }
+
+    /// Estado de reproducción. `false` por defecto.
+    fn is_playing(&self) -> bool {
+        false
+    }
 }
 
 #[derive(Default)]

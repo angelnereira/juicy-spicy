@@ -1,0 +1,23 @@
+[package]
+name = "juicy-bridge"
+description = "Puente TCP local (JSON por línea) entre clientes y el núcleo juicy-spicy"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[lib]
+name = "juicy_bridge"
+path = "src/lib.rs"
+
+[[bin]]
+name = "juicy-bridge"
+path = "src/main.rs"
+
+[dependencies]
+juicy-core = { path = "../juicy-core" }
+juicy-audio = { path = "../juicy-audio" }
+juicy-ytmusic = { path = "../juicy-ytmusic" }
+juicy-format = { path = "../juicy-format" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

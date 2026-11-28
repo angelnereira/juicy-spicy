@@ -1,0 +1,20 @@
+[package]
+name = "juicy-format"
+description = "Formato propio de juicy-spicy: playlists .mix y proyectos .jsmx"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[lib]
+name = "juicy_format"
+path = "src/lib.rs"
+
+[[bin]]
+name = "juicy-format"
+path = "src/main.rs"
+
+[dependencies]
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+juicy-ytmusic = { path = "../juicy-ytmusic" }

@@ -1,0 +1,9 @@
+{
+  "format": "juicy-spicy-project",
+  "version": 1,
+  "name": "juicy-spicy",
+  "entry": "playlists/juicy-spicy.mix",
+  "playlists": [
+    "playlists/juicy-spicy.mix"
+  ]
+}

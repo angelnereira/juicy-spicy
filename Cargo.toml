@@ -2,8 +2,12 @@
 resolver = "2"
 members = [
     "crates/juicy-core",
+    "crates/juicy-audio",
+    "crates/juicy-bridge",
     "crates/juicy-ai",
     "crates/juicy-mcp",
+    "crates/juicy-ytmusic",
+    "crates/juicy-format",
 ]
 
 [workspace.package]

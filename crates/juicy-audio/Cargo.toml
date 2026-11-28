@@ -1,0 +1,12 @@
+[package]
+name = "juicy-audio"
+description = "Reproducción CPAL y decodificación WAV PCM16 para juicy-spicy"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[dependencies]
+juicy-core = { path = "../juicy-core" }
+cpal = "0.15.3"
+hound = "3.5.1"
