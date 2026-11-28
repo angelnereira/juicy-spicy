@@ -1,0 +1,9 @@
+[package]
+name = "juicy-core"
+description = "Núcleo de dominio: audio, controladores y bus de eventos"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[dependencies]

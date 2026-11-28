@@ -1,0 +1,17 @@
+[package]
+name = "juicy-mcp"
+description = "Servidor MCP (JSON-RPC por stdio) para juicy-spicy"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[[bin]]
+name = "juicy-mcp"
+path = "src/main.rs"
+
+[dependencies]
+juicy-core = { path = "../juicy-core" }
+juicy-ai = { path = "../juicy-ai" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

@@ -1,0 +1,27 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#241046"/>
+      <stop offset="100%" stop-color="#0B0718"/>
+    </linearGradient>
+    <linearGradient id="chili" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#FF9A3D"/>
+      <stop offset="100%" stop-color="#E6233F"/>
+    </linearGradient>
+  </defs>
+  <rect width="512" height="512" rx="112" fill="url(#bg)"/>
+  <circle cx="256" cy="256" r="190" fill="#FFFFFF" opacity="0.05"/>
+  <path d="M126 276 C126 150 196 96 256 96 C316 96 386 150 386 276"
+        fill="none" stroke="#FFD84D" stroke-width="30" stroke-linecap="round"/>
+  <rect x="92" y="246" width="78" height="132" rx="39" fill="#FFD84D"/>
+  <path d="M338 246 C392 246 420 286 420 332 C420 386 386 422 342 422
+           C310 422 292 402 292 374 C292 346 312 326 338 326
+           C356 326 368 338 368 354 C368 364 362 370 352 372
+           C368 376 382 358 382 336 C382 300 362 276 338 276 Z"
+        fill="url(#chili)"/>
+  <path d="M340 248 C336 226 348 210 370 206" fill="none"
+        stroke="#5FD35F" stroke-width="16" stroke-linecap="round"/>
+  <circle cx="126" cy="408" r="12" fill="#FF5A36"/>
+  <circle cx="374" cy="456" r="9" fill="#FFD84D"/>
+  <circle cx="414" cy="398" r="7" fill="#FF5A36"/>
+</svg>

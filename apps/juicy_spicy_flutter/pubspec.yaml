@@ -1,0 +1,16 @@
+name: juicy_spicy
+description: "juicy-spicy: app de DJ con núcleo Rust e integraciones IA/MCP"
+publish_to: none
+version: 0.1.0+1
+
+environment:
+  sdk: '>=3.13.0 <4.0.0'
+
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+
+flutter:
+  uses-material-design: true
+  assets:
+    - assets/logo.png
