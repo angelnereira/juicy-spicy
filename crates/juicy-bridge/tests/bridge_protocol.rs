@@ -10,13 +10,18 @@ use std::io::{BufRead, BufReader, Write};
 use std::net::{TcpListener, TcpStream};
 use std::time::Duration;
 
+/// Daemon de prueba con dos decks, igual que `juicy-bridge --demo`.
 fn start_daemon() -> String {
+    start_daemon_with(AppState::with_decks(2))
+}
+
+fn start_daemon_with(state: AppState) -> String {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind efímero");
     let addr = listener.local_addr().expect("dirección local");
     std::thread::Builder::new()
         .name("test-bridge".to_string())
         .spawn(move || {
-            let _ = serve_listener(listener, AppState::new());
+            let _ = serve_listener(listener, state);
         })
         .expect("hilo del daemon de prueba");
     addr.to_string()
@@ -60,7 +65,16 @@ fn status_returns_the_full_snapshot() {
     assert_eq!(response["ok"], true);
     assert_eq!(response["result"]["product"], "juicy-spicy");
     assert_eq!(response["result"]["audio"], "stopped");
-    assert_eq!(response["result"]["decks"][0]["id"], 1);
+    let decks = response["result"]["decks"].as_array().expect("decks");
+    assert_eq!(decks.len(), 2, "el puente debe exponer dos decks");
+    assert_eq!(decks[0]["id"], 1);
+    assert_eq!(decks[1]["id"], 2);
+    assert_eq!(decks[0]["bpm"], 128.0);
+    assert_eq!(decks[1]["bpm"], 128.0);
+    assert_eq!(decks[0]["gain"], 1.0);
+    assert_eq!(decks[0]["eq"]["low"], 1.0);
+    assert_eq!(decks[1]["track"], Value::Null);
+    assert_eq!(response["result"]["crossfader"], 0.5);
 }
 
 #[test]
@@ -163,6 +177,110 @@ fn mutations_push_state_changed_to_other_clients() {
         .expect("leer push state_changed");
     let push: Value = serde_json::from_str(pushed.trim()).expect("push JSON válido");
     assert_eq!(push["event"], "state_changed");
+    assert_eq!(push["state"]["decks"].as_array().unwrap().len(), 2);
     assert_eq!(push["state"]["decks"][0]["id"], 1);
     assert_eq!(push["state"]["decks"][0]["bpm"], 155.0);
+    assert_eq!(push["state"]["decks"][1]["id"], 2);
+    assert_eq!(push["state"]["crossfader"], 0.5);
+}
+
+#[test]
+fn mixxx_controls_are_visible_in_status() {
+    let addr = start_daemon();
+    let mut client = connect(&addr);
+
+    for (method, params) in [
+        ("set_gain", json!({ "deck": 1, "value": 0.8 })),
+        ("set_volume", json!({ "deck": 2, "volume": 0.6 })),
+        ("set_eq", json!({ "deck": 1, "band": "mid", "value": 0.4 })),
+        ("set_eq", json!({ "deck": 2, "band": "high", "value": 0.2 })),
+        ("set_crossfader", json!({ "value": 0.3 })),
+    ] {
+        let response = send(
+            &mut client,
+            json!({ "id": "m", "method": method, "params": params }),
+        );
+        assert_eq!(response["ok"], true, "método {method} falló");
+    }
+
+    let status = send(&mut client, json!({ "id": "s", "method": "status" }));
+    assert_eq!(status["result"]["decks"][0]["gain"], 0.8);
+    assert_eq!(status["result"]["decks"][0]["eq"]["mid"], 0.4);
+    assert_eq!(status["result"]["decks"][1]["eq"]["high"], 0.2);
+    assert_eq!(status["result"]["decks"][1]["gain"], 0.6);
+    assert_eq!(status["result"]["crossfader"], 0.3);
+}
+
+#[test]
+fn cue_keeps_playing_and_sync_copies_the_other_bpm() {
+    let addr = start_daemon();
+    let mut client = connect(&addr);
+
+    let played = send(
+        &mut client,
+        json!({ "id": "p", "method": "play", "params": { "deck": 1 } }),
+    );
+    assert_eq!(played["result"]["decks"][0]["playing"], true);
+
+    let cued = send(
+        &mut client,
+        json!({ "id": "c", "method": "cue", "params": { "deck": 1 } }),
+    );
+    assert_eq!(cued["ok"], true);
+    assert_eq!(cued["result"]["decks"][0]["position_frames"], 0);
+    assert_eq!(cued["result"]["decks"][0]["playing"], true, "cue no detiene");
+
+    let bpm = send(
+        &mut client,
+        json!({ "id": "b", "method": "set_bpm", "params": { "deck": 2, "bpm": 124.0 } }),
+    );
+    assert_eq!(bpm["result"]["decks"][1]["bpm"], 124.0);
+
+    let synced = send(
+        &mut client,
+        json!({ "id": "y", "method": "sync", "params": { "deck": 1 } }),
+    );
+    assert_eq!(synced["ok"], true);
+    assert_eq!(synced["result"]["decks"][0]["bpm"], 124.0);
+    assert_eq!(synced["result"]["decks"][1]["bpm"], 124.0);
+}
+
+#[test]
+fn new_methods_validate_their_params() {
+    let addr = start_daemon();
+    let mut client = connect(&addr);
+
+    let cases = [
+        ("set_gain", json!({ "deck": 1, "value": 1.1 })),
+        ("set_gain", json!({ "deck": 1 })),
+        ("set_volume", json!({ "deck": 1, "volume": -0.2 })),
+        ("set_eq", json!({ "deck": 1, "band": "bass", "value": 0.5 })),
+        ("set_eq", json!({ "deck": 1, "band": "low", "value": -0.1 })),
+        ("set_crossfader", json!({ "value": 9.0 })),
+        ("cue", json!({ "deck": 5 })),
+    ];
+    for (method, params) in cases {
+        let response = send(
+            &mut client,
+            json!({ "id": "bad", "method": method, "params": params }),
+        );
+        assert_eq!(response["ok"], false, "{method} aceptó parámetros inválidos");
+        assert!(response["error"].is_string());
+    }
+
+    let status = send(&mut client, json!({ "id": "s", "method": "status" }));
+    assert_eq!(status["result"]["decks"][0]["gain"], 1.0);
+    assert_eq!(status["result"]["crossfader"], 0.5);
+}
+
+#[test]
+fn sync_needs_a_second_deck() {
+    let addr = start_daemon_with(AppState::new());
+    let mut client = connect(&addr);
+    let response = send(
+        &mut client,
+        json!({ "id": "one", "method": "sync", "params": { "deck": 1 } }),
+    );
+    assert_eq!(response["ok"], false);
+    assert!(response["error"].as_str().unwrap().contains("al menos dos decks"));
 }

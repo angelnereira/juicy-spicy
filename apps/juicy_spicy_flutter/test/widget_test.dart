@@ -59,16 +59,21 @@ class FakeBridge implements BridgeLike {
     _states.add(next);
   }
 
-  List<String> get methods => calls.map((call) => call.method).toList(growable: false);
+  List<String> get methods =>
+      calls.map((call) => call.method).toList(growable: false);
 
   List<({String method, Map<String, dynamic>? params})> callsTo(String method) =>
       calls.where((call) => call.method == method).toList(growable: false);
 }
 
+/// Snapshot con dos decks (ids 1 y 2), como el que publica el daemon.
 Map<String, dynamic> snapshot({
   double bpm = 128,
+  double bpm2 = 128,
   bool playing = false,
+  bool playing2 = false,
   Object? track,
+  Object? track2,
 }) {
   return <String, dynamic>{
     'product': 'juicy-spicy',
@@ -79,8 +84,14 @@ Map<String, dynamic> snapshot({
         'playing': playing,
         'track': track,
       },
+      <String, dynamic>{
+        'id': 2,
+        'bpm': bpm2,
+        'playing': playing2,
+        'track': track2,
+      },
     ],
-    'audio': playing ? 'playing' : 'stopped',
+    'audio': playing || playing2 ? 'playing' : 'stopped',
   };
 }
 
@@ -95,7 +106,7 @@ void main() {
     expect(find.text('juicy-spicy'), findsWidgets);
   });
 
-  testWidgets('el estado del fake se refleja en la UI', (tester) async {
+  testWidgets('el estado del fake se refleja en ambos decks', (tester) async {
     final fake = FakeBridge(
       state: snapshot(bpm: 145, playing: true, track: 'demo.wav'),
     );
@@ -106,24 +117,66 @@ void main() {
     expect(find.text('demo.wav'), findsOneWidget);
     expect(find.text('Conectado'), findsOneWidget);
 
-    fake.emit(snapshot(bpm: 160, track: 'otra.wav'));
+    fake.emit(snapshot(
+      bpm: 160,
+      bpm2: 175,
+      track: 'otra.wav',
+      track2: 'otra2.wav',
+    ));
     await tester.pumpAndSettle();
     expect(find.text('160 BPM'), findsOneWidget);
+    expect(find.text('175 BPM'), findsOneWidget);
     expect(find.text('otra.wav'), findsOneWidget);
+    expect(find.text('otra2.wav'), findsOneWidget);
   });
 
-  testWidgets('pulsar Play envía el comando play con el deck', (tester) async {
+  testWidgets('pulsar Play del deck 1 envía play con el deck 1', (tester) async {
     final fake = FakeBridge(state: snapshot());
     await tester.pumpWidget(wrap(DeckPage(bridge: fake)));
     await tester.pumpAndSettle();
 
     expect(fake.methods, contains('status'));
-    await tester.tap(find.byKey(const Key('play-1')));
+    await tester.tap(find.byKey(const Key('deck-1-play')));
     await tester.pumpAndSettle();
 
     final play = fake.callsTo('play');
     expect(play, hasLength(1));
     expect(play.single.params, <String, dynamic>{'deck': 1});
+  });
+
+  testWidgets('aparecen los dos decks y deck-2-play envía play con deck 2',
+      (tester) async {
+    final semantics = tester.ensureSemantics();
+    final fake = FakeBridge(
+      state: snapshot(track: 'demo.wav', track2: 'otra.wav'),
+    );
+    await tester.pumpWidget(wrap(DeckPage(bridge: fake)));
+    await tester.pumpAndSettle();
+
+    // Ambos decks se renderizan desde state['decks'].
+    expect(find.byKey(const Key('deck-1-play')), findsOneWidget);
+    expect(find.byKey(const Key('deck-2-play')), findsOneWidget);
+    expect(find.byKey(const Key('deck-1-bpm')), findsOneWidget);
+    expect(find.byKey(const Key('deck-2-bpm')), findsOneWidget);
+    expect(find.text('demo.wav'), findsOneWidget);
+    expect(find.text('otra.wav'), findsOneWidget);
+
+    // Etiquetas legibles por AT-SPI.
+    expect(find.bySemanticsLabel('deck-1-play'), findsOneWidget);
+    expect(find.bySemanticsLabel('deck-2-play'), findsOneWidget);
+    expect(find.bySemanticsLabel('deck-1-bpm'), findsOneWidget);
+    expect(find.bySemanticsLabel('deck-2-bpm'), findsOneWidget);
+    expect(find.bySemanticsLabel('crossfader'), findsOneWidget);
+
+    await tester.ensureVisible(find.byKey(const Key('deck-2-play')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const Key('deck-2-play')));
+    await tester.pumpAndSettle();
+
+    final play = fake.callsTo('play');
+    expect(play, hasLength(1));
+    expect(play.single.params, <String, dynamic>{'deck': 2});
+    semantics.dispose();
   });
 
   testWidgets('Cargar demo envía la ruta absoluta al daemon', (tester) async {
@@ -142,7 +195,7 @@ void main() {
     );
   });
 
-  testWidgets('el slider de BPM envía set_bpm', (tester) async {
+  testWidgets('el slider de BPM envía set_bpm al deck 1', (tester) async {
     final fake = FakeBridge(state: snapshot());
     await tester.pumpWidget(wrap(DeckPage(bridge: fake)));
     await tester.pumpAndSettle();
@@ -155,7 +208,23 @@ void main() {
     expect(setBpm.single.params?['deck'], 1);
   });
 
-  testWidgets('un fallo del bridge al importar YT se muestra sin excepción', (tester) async {
+  testWidgets('el crossfader envía set_crossfader por el bridge', (tester) async {
+    final fake = FakeBridge(state: snapshot());
+    await tester.pumpWidget(wrap(DeckPage(bridge: fake)));
+    await tester.pumpAndSettle();
+
+    await tester.ensureVisible(find.byKey(const Key('crossfader')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const Key('crossfader')));
+    await tester.pumpAndSettle();
+
+    final crossfader = fake.callsTo('set_crossfader');
+    expect(crossfader, hasLength(1));
+    expect(crossfader.single.params?.containsKey('value'), isTrue);
+  });
+
+  testWidgets('un fallo del bridge al importar YT se muestra sin excepción',
+      (tester) async {
     final service = YtMusicService(bridge: _ThrowingYtBridge());
     await tester.pumpWidget(wrap(YtMusicPage(service: service)));
     await tester.pumpAndSettle();

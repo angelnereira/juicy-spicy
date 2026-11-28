@@ -8,6 +8,8 @@ members = [
     "crates/juicy-mcp",
     "crates/juicy-ytmusic",
     "crates/juicy-format",
+    "crates/juicy-library",
+    "crates/juicy-midi",
 ]
 
 [workspace.package]

@@ -3,6 +3,10 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 
 import '../../services/bridge.dart';
+import 'deck_widgets.dart';
+
+export 'deck_widgets.dart'
+    show DeckPanel, LibraryPanel, LibraryTrack, MixerSection, kMixerDeckIds;
 
 /// El daemon resuelve el asset; se le envía la ruta absoluta del repositorio.
 const String kDemoTrackPath =
@@ -25,6 +29,7 @@ class _DeckPageState extends State<DeckPage> {
   BridgeState? _state;
   final Map<int, double> _localBpm = <int, double>{};
   String? _message;
+  String? _mixerNotice;
 
   @override
   void initState() {
@@ -51,6 +56,24 @@ class _DeckPageState extends State<DeckPage> {
     _stateSub?.cancel();
     _connectionSub?.cancel();
     super.dispose();
+  }
+
+  /// Renderiza todos los decks del snapshot. Si el daemon todavía publica
+  /// menos de dos, se completan con decks vacíos para conservar la mesa.
+  List<Map<String, dynamic>> _visibleDecks() {
+    final decks = _decksOf(_state).toList();
+    for (final id in kMixerDeckIds) {
+      if (!decks.any((deck) => _deckId(deck) == id)) {
+        decks.add(<String, dynamic>{
+          'id': id,
+          'bpm': 128.0,
+          'playing': false,
+          'track': null,
+        });
+      }
+    }
+    decks.sort((a, b) => _deckId(a).compareTo(_deckId(b)));
+    return decks;
   }
 
   List<Map<String, dynamic>> _decksOf(BridgeState? state) {
@@ -94,146 +117,190 @@ class _DeckPageState extends State<DeckPage> {
     }
   }
 
-  @override
-  Widget build(BuildContext context) {
-    final colors = Theme.of(context).colorScheme;
-    final decks = _decksOf(_state);
-    final connected = widget.bridge.connected;
+  /// Comandos del mezclador que el daemon quizá aún no implemente: se envían
+  /// igual y un `ok:false` se degrada a un aviso local sin romper la mesa.
+  Future<void> _sendMixer(
+    String method,
+    Map<String, dynamic> params,
+  ) async {
+    try {
+      await widget.bridge.send(method, params);
+      if (mounted && _mixerNotice != null) {
+        setState(() => _mixerNotice = null);
+      }
+    } catch (_) {
+      if (!mounted) return;
+      setState(() {
+        _mixerNotice =
+            'Mezclador: $method no disponible en el daemon (controles locales activos).';
+      });
+    }
+  }
 
-    return ListView(
-      padding: const EdgeInsets.all(16),
-      children: [
-        Row(
-          children: [
-            Chip(
-              key: const Key('bridge-connection'),
-              avatar: Icon(
-                connected ? Icons.link : Icons.link_off,
-                size: 18,
-                color: connected ? colors.onPrimaryContainer : colors.onErrorContainer,
-              ),
-              backgroundColor:
-                  connected ? colors.primaryContainer : colors.errorContainer,
-              label: Text(connected ? 'Conectado' : 'Sin conexión'),
-            ),
-            const Spacer(),
-            FilledButton.tonalIcon(
-              key: const Key('load-demo'),
-              onPressed: () => unawaited(
-                _send('load_track', {'deck': 1, 'path': kDemoTrackPath}),
-              ),
-              icon: const Icon(Icons.audiotrack),
-              label: const Text('Cargar demo'),
-            ),
-          ],
-        ),
-        if (_message != null) ...[
-          const SizedBox(height: 12),
-          Text(
-            _message!,
-            key: const Key('bridge-error'),
-            style: TextStyle(color: colors.error),
-          ),
-        ],
-        const SizedBox(height: 12),
-        if (decks.isEmpty)
-          Card(
-            child: ListTile(
-              leading: const Icon(Icons.hourglass_empty),
-              title: const Text('Esperando estado del daemon…'),
-            ),
-          )
-        else
-          for (final deck in decks) ...[
-            _buildDeckCard(context, deck),
-            const SizedBox(height: 12),
-          ],
-      ],
+  Future<void> _cue(int id) async {
+    try {
+      await widget.bridge.send('cue', <String, dynamic>{'deck': id});
+    } catch (_) {
+      // El daemon actual no expone `cue`: se materializa cargando la demo.
+      await _send('load_track', <String, dynamic>{
+        'deck': id,
+        'path': kDemoTrackPath,
+      });
+    }
+  }
+
+  Widget _buildDeckPanel(BuildContext context, Map<String, dynamic> deck) {
+    final id = _deckId(deck);
+    final bpm = _bpmOf(deck);
+
+    return DeckPanel(
+      id: id,
+      trackLabel: _trackLabel(deck),
+      bpm: bpm,
+      playing: deck['playing'] == true,
+      onPlay: () => unawaited(_send(
+            deck['playing'] == true ? 'pause' : 'play',
+            <String, dynamic>{'deck': id},
+          )),
+      onCue: () => unawaited(_cue(id)),
+      onSync: () => unawaited(
+        _sendMixer('sync', <String, dynamic>{'deck': id}),
+      ),
+      onRateChanged: (value) => setState(() => _localBpm[id] = value),
+      onRateChangeEnd: (value) => unawaited(
+        _send('set_bpm', <String, dynamic>{'deck': id, 'bpm': value}),
+      ),
     );
   }
 
-  Widget _buildDeckCard(BuildContext context, Map<String, dynamic> deck) {
-    final colors = Theme.of(context).colorScheme;
-    final id = _deckId(deck);
-    final playing = deck['playing'] == true;
-    final bpm = _bpmOf(deck);
+  List<Widget> _deckWidgets(
+    BuildContext context,
+    List<Map<String, dynamic>> decks, {
+    required bool wide,
+  }) {
+    final widgets = <Widget>[];
+    for (var index = 0; index < decks.length; index++) {
+      if (index > 0) {
+        widgets.add(SizedBox(width: wide ? 12 : 0, height: wide ? 0 : 12));
+      }
+      final panel = _buildDeckPanel(context, decks[index]);
+      widgets.add(wide ? Expanded(child: panel) : panel);
+    }
+    return widgets;
+  }
 
-    return Card(
-      child: Padding(
-        padding: const EdgeInsets.all(20),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Row(
-              children: [
-                Expanded(
-                  child: Text(
-                    'Deck $id',
-                    style: Theme.of(context).textTheme.headlineSmall,
+  @override
+  Widget build(BuildContext context) {
+    final colors = Theme.of(context).colorScheme;
+    final connected = widget.bridge.connected;
+
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final decks = _visibleDecks();
+        final wide = constraints.maxWidth >= 900 && decks.length <= 2;
+
+        return SingleChildScrollView(
+          padding: const EdgeInsets.all(16),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Row(
+                children: [
+                  KeyedSubtree(
+                    key: const Key('bridge-connection'),
+                    child: Semantics(
+                      label: 'bridge-connection',
+                      container: true,
+                      child: Chip(
+                        avatar: Icon(
+                          connected ? Icons.link : Icons.link_off,
+                          size: 18,
+                          color: connected
+                              ? colors.onPrimaryContainer
+                              : colors.onErrorContainer,
+                        ),
+                        backgroundColor: connected
+                            ? colors.primaryContainer
+                            : colors.errorContainer,
+                        label: Text(connected ? 'Conectado' : 'Sin conexión'),
+                      ),
+                    ),
                   ),
-                ),
-                if (playing) Icon(Icons.play_circle_fill, color: colors.primary),
-              ],
-            ),
-            const SizedBox(height: 12),
-            Card(
-              clipBehavior: Clip.antiAlias,
-              child: Container(
-                height: 72,
-                width: double.infinity,
-                color: colors.surfaceContainerHighest,
-                child: Center(child: Icon(Icons.graphic_eq, color: colors.primary)),
-              ),
-            ),
-            const SizedBox(height: 12),
-            Text(
-              _trackLabel(deck),
-              key: Key('track-$id'),
-              style: Theme.of(context).textTheme.bodyMedium,
-            ),
-            const SizedBox(height: 8),
-            Text('${bpm.round()} BPM', key: Key('bpm-$id')),
-            Slider(
-              key: Key('bpm-slider-$id'),
-              value: bpm.clamp(60.0, 200.0),
-              min: 60,
-              max: 200,
-              onChanged: (value) => setState(() => _localBpm[id] = value),
-              onChangeEnd: (value) => unawaited(
-                _send('set_bpm', {'deck': id, 'bpm': value}),
-              ),
-            ),
-            const SizedBox(height: 8),
-            Wrap(
-              spacing: 12,
-              children: [
-                FilledButton.icon(
-                  key: Key('play-$id'),
-                  onPressed: () => unawaited(_send('play', {'deck': id})),
-                  icon: const Icon(Icons.play_arrow),
-                  label: const Text('Play'),
-                ),
-                OutlinedButton.icon(
-                  key: Key('pause-$id'),
-                  onPressed: () => unawaited(_send('pause', {'deck': id})),
-                  icon: const Icon(Icons.pause),
-                  label: const Text('Pause'),
-                ),
-                OutlinedButton.icon(
-                  key: Key('cue-$id'),
-                  // El contrato del daemon no expone `cue`: se materializa
-                  // cargando la pista demo en el deck.
-                  onPressed: () => unawaited(
-                    _send('load_track', {'deck': id, 'path': kDemoTrackPath}),
+                  const Spacer(),
+                  Semantics(
+                    label: 'load-demo',
+                    button: true,
+                    child: FilledButton.tonalIcon(
+                      key: const Key('load-demo'),
+                      onPressed: () => unawaited(
+                        _send('load_track', <String, dynamic>{
+                          'deck': 1,
+                          'path': kDemoTrackPath,
+                        }),
+                      ),
+                      icon: const Icon(Icons.audiotrack),
+                      label: const Text('Cargar demo'),
+                    ),
                   ),
-                  icon: const Icon(Icons.flash_on),
-                  label: const Text('Cue'),
+                ],
+              ),
+              if (_message != null) ...[
+                const SizedBox(height: 12),
+                Text(
+                  _message!,
+                  key: const Key('bridge-error'),
+                  style: TextStyle(color: colors.error),
                 ),
               ],
-            ),
-          ],
-        ),
-      ),
+              if (_mixerNotice != null) ...[
+                const SizedBox(height: 12),
+                Text(
+                  _mixerNotice!,
+                  key: const Key('mixer-notice'),
+                  style: TextStyle(color: colors.secondary),
+                ),
+              ],
+              const SizedBox(height: 12),
+              if (wide)
+                Row(children: _deckWidgets(context, decks, wide: true))
+              else
+                Column(children: _deckWidgets(context, decks, wide: false)),
+              const SizedBox(height: 12),
+              MixerSection(
+                decks: decks.map(_deckId).toList(growable: false),
+                onCrossfader: (value) => unawaited(
+                  _sendMixer('set_crossfader', <String, dynamic>{
+                    'value': value,
+                  }),
+                ),
+                onChannel: (deck, value) => unawaited(
+                  _sendMixer('set_volume', <String, dynamic>{
+                    'deck': deck,
+                    'volume': value,
+                  }),
+                ),
+                onEq: (deck, band, value) => unawaited(
+                  _sendMixer('set_eq', <String, dynamic>{
+                    'deck': deck,
+                    'band': band,
+                    'value': value,
+                  }),
+                ),
+              ),
+              const SizedBox(height: 12),
+              const LibraryPanel(
+                tracks: <LibraryTrack>[
+                  LibraryTrack(
+                    title: 'Dancehall Planet',
+                    artist: 'juicy-spicy.mix',
+                    bpm: 128,
+                  ),
+                ],
+              ),
+            ],
+          ),
+        );
+      },
     );
   }
 }

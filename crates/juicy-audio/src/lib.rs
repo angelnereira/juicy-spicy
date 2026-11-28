@@ -396,4 +396,41 @@ mod tests {
         backend.set_gain(f32::NAN);
         assert_eq!(backend.gain(), 1.0);
     }
+
+    /// Dos backends no comparten estado mutable: cada uno tiene sus propios
+    /// atómicos y su propio `Arc<WavData>`. Base del demo de dos decks.
+    #[test]
+    fn two_backends_have_independent_state() {
+        let mut first = CpalBackend::new();
+        let second = CpalBackend::new();
+        first.set_gain(0.25);
+        assert_eq!(first.gain(), 0.25);
+        assert_eq!(second.gain(), 1.0);
+
+        let wav = WavData::from_path(demo_path()).unwrap();
+        first.load(wav).unwrap();
+        assert!(first.wav().is_some());
+        assert!(second.wav().is_none());
+        assert_eq!(second.cursor(), 0);
+    }
+
+    /// Verificación en hardware real de que dos streams CPAL pueden coexistir.
+    /// Ignorada por defecto para que `cargo test --offline` no dependa de ALSA.
+    #[test]
+    #[ignore = "requiere dispositivo de salida real; ejecutar con --ignored"]
+    fn two_cpal_streams_can_coexist() {
+        let wav = WavData::from_path(demo_path()).unwrap();
+        let mut first = CpalBackend::new();
+        first.open(&AudioConfig::default()).unwrap();
+        first.load(wav.clone()).unwrap();
+        let mut second = CpalBackend::new();
+        second.open(&AudioConfig::default()).unwrap();
+        second.load(wav).unwrap();
+
+        assert!(first.is_playing(), "primer stream activo");
+        assert!(second.is_playing(), "segundo stream activo");
+        first.set_gain(0.5);
+        assert_eq!(first.gain(), 0.5);
+        assert_eq!(second.gain(), 1.0);
+    }
 }

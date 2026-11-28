@@ -3,8 +3,10 @@
 //! Uso:
 //!   juicy-bridge [--host 127.0.0.1] [--port 8787] [--demo]
 //!
-//! `--demo` carga `assets/audio/demo.wav` en el deck 1, lo reproduce con
-//! `juicy-audio` y deja el backend vivo mientras el daemon atiende conexiones.
+//! `--demo` arranca el estado con dos decks (`AppState::with_decks(2)`), carga
+//! `assets/audio/demo.wav` en ambos y mantiene los backends vivos mientras el
+//! daemon atiende conexiones. El deck 1 queda a 128 BPM y el deck 2 a 124 BPM
+//! para que la UItipo Mixxx vea dos decks con estado distinto.
 
 use juicy_audio::{CpalBackend, WavData};
 use juicy_bridge::serve;
@@ -64,11 +66,13 @@ fn main() {
 
 fn run() -> Result<(), String> {
     let cli = parse_args(std::env::args())?;
-    let state = AppState::new();
+    // Dos decks reales en runtime: el snapshot de `status` devuelve siempre
+    // los decks con ids 1 y 2, incluso sin `--demo`.
+    let state = AppState::with_decks(2);
 
-    // Se mantiene vivo durante el serve: al caer el backend se detendría la
-    // reproducción del demo.
-    let _demo_backend = if cli.demo {
+    // Se mantienen vivos durante el serve: al caer los backends se detendría
+    // la reproducción del demo.
+    let _demo_backends = if cli.demo {
         Some(start_demo(&state)?)
     } else {
         None
@@ -79,28 +83,63 @@ fn run() -> Result<(), String> {
     serve(addr, state)
 }
 
-/// Carga el WAV del demo en el deck 1 y lo reproduce con juicy-audio.
-fn start_demo(state: &AppState) -> Result<CpalBackend, String> {
+/// Abre un backend CPAL independiente y le carga una copia del WAV del demo.
+fn open_demo_deck(wav: &WavData) -> Result<CpalBackend, String> {
     let mut backend = CpalBackend::new();
     backend.open(&AudioConfig::default())?;
-    let wav = WavData::from_path(DEMO_WAV)?;
-    backend.load(wav)?;
+    backend.load(wav.clone())?;
     // `open` ya deja el stream activo; si el dispositivo arrancó pausado,
     // forzamos la reproducción real del WAV cargado.
     if !backend.is_playing() {
         backend.play()?;
     }
+    Ok(backend)
+}
+
+/// Carga el WAV del demo en los dos decks y devuelve los backends que deben
+/// permanecer vivos mientras el daemon atiende conexiones.
+///
+/// Seguridad de los dos streams: cada `CpalBackend` posee su propio `Stream`,
+/// su propio `Arc<WavData>` y sus atómicos (`cursor`, `playing`, `gain`); no
+/// comparten memoria mutable ni cerrojos en los callbacks, y CPAL mezcla los
+/// streams en el dispositivo de salida. Por eso es seguro abrir dos backends
+/// y cargar la demo también en el deck 2 (128 BPM en el deck 1, 124 en el 2).
+/// El BPM es metadato del estado: el demo no hace time-stretch del WAV, así
+/// que ambos suenan a la velocidad nativa sin artefactos de remuestreo.
+///
+/// Si el dispositivo rechaza el segundo stream (p. ej. un backend ALSA sin
+/// `dmix`), el deck 2 se deja parado y sin pista en lugar de derribar el
+/// daemon: el estado sigue teniendo dos decks y la UI puede cargarlo después.
+fn start_demo(state: &AppState) -> Result<Vec<CpalBackend>, String> {
+    let wav = WavData::from_path(DEMO_WAV)?;
+    let mut backends = vec![open_demo_deck(&wav)?];
 
     state.set_track(1, DEMO_WAV.to_string())?;
     state.set_playing(1, true)?;
+
+    match open_demo_deck(&wav) {
+        Ok(second) => {
+            backends.push(second);
+            state.set_track(2, DEMO_WAV.to_string())?;
+            state.set_playing(2, true)?;
+            state.set_bpm(2, 124.0)?;
+        }
+        Err(error) => {
+            eprintln!(
+                "juicy-bridge demo: segundo stream no disponible ({error}); \
+                 deck 2 queda parado, sin pista y a 128 BPM"
+            );
+        }
+    }
+
     // Refleja en el snapshot que el motor de audio real está reproduciendo.
     state.set_audio_running(AudioConfig::default().sample_rate);
 
     eprintln!(
-        "juicy-bridge demo: deck 1 = {DEMO_WAV} (is_playing={})",
-        backend.is_playing()
+        "juicy-bridge demo: {} streams activos, deck 1 = {DEMO_WAV}",
+        backends.len()
     );
-    Ok(backend)
+    Ok(backends)
 }
 
 #[cfg(test)]

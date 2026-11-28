@@ -8,13 +8,18 @@
 //! - push:     `{"event":"state_changed","state":<StateSnapshot>}`
 //!
 //! Métodos: `status`, `load_track`, `play`, `pause`, `set_bpm`,
+//! `set_gain` (alias `set_volume` de la UI), `set_eq`, `set_crossfader`,
+//! `cue`, `sync`,
 //! `youtube_import` (metadatos de playlist vía API oficial),
 //! `project_open` (abre un manifiesto `.jsmx` y sus `.mix`).
+//! Los controles tipo Mixxx (`gain`, `eq`, `crossfader`, `cue`) viajan en cada
+//! snapshot con `#[serde(default)]`, por lo que snapshots antiguos siguen
+//! siendo válidos al deserializarse.
 //! El transporte usa `std::net::TcpListener` y un hilo por conexión; no hay
 //! dependencias de async runtime. El push lo emite un hilo de eventos único
 //! que escribe en los sockets registrados y descarta los que ya murieron.
 
-use juicy_core::AppState;
+use juicy_core::{AppState, EqBand};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -268,6 +273,46 @@ fn dispatch(
             state.set_bpm(deck, bpm)?;
             changed(state)
         }
+        "set_gain" => {
+            let deck = parse_deck(params)?;
+            let value = parse_unit(params, "value")?;
+            state.set_gain(deck, value)?;
+            changed(state)
+        }
+        // Alias usado por la sección de mezcla de la UI (`volume` en vez de
+        // `value`): el fader de canal es la misma ganancia normalizada.
+        "set_volume" => {
+            let deck = parse_deck(params)?;
+            let value = parse_unit(params, "volume")?;
+            state.set_gain(deck, value)?;
+            changed(state)
+        }
+        "set_eq" => {
+            let deck = parse_deck(params)?;
+            let raw_band = params
+                .get("band")
+                .and_then(Value::as_str)
+                .ok_or_else(|| "band requerido (low|mid|high)".to_string())?;
+            let band = EqBand::parse(raw_band)?;
+            let value = parse_unit(params, "value")?;
+            state.set_eq(deck, band, value)?;
+            changed(state)
+        }
+        "set_crossfader" => {
+            let value = parse_unit(params, "value")?;
+            state.set_crossfader(value)?;
+            changed(state)
+        }
+        "cue" => {
+            let deck = parse_deck(params)?;
+            state.cue(deck)?;
+            changed(state)
+        }
+        "sync" => {
+            let deck = parse_deck(params)?;
+            state.sync(deck)?;
+            changed(state)
+        }
         "youtube_import" => {
             let url = params
                 .get("url")
@@ -337,6 +382,15 @@ fn changed(state: &AppState) -> Result<(Value, Option<String>), String> {
     Ok((snapshot, Some(line)))
 }
 
+/// Control normalizado `[0, 1]`. El rango lo valida `AppState`, aquí solo se
+/// exige que el JSON traiga un número (los literales JSON no pueden ser NaN).
+fn parse_unit(params: &Value, key: &str) -> Result<f64, String> {
+    params
+        .get(key)
+        .and_then(Value::as_f64)
+        .ok_or_else(|| format!("{key} requerido (0..=1)"))
+}
+
 fn parse_deck(params: &Value) -> Result<u8, String> {
     let deck = params
         .get("deck")
@@ -374,5 +428,69 @@ mod tests {
         assert_eq!(response["id"], "9");
         assert_eq!(response["ok"], false);
         assert!(response["error"].as_str().unwrap().contains("desconocido"));
+    }
+
+    /// Petición -> (resultado, push) sin red; el push se comprueba como línea.
+    fn call(state: &AppState, method: &str, params: Value) -> (Value, Option<String>) {
+        handle_request(
+            state,
+            Request { id: json!("t"), method: method.to_string(), params },
+        )
+    }
+
+    #[test]
+    fn mixxx_methods_are_dispatched_and_serialized() {
+        let state = AppState::with_decks(2);
+
+        let (gain, push) = call(&state, "set_gain", json!({ "deck": 1, "value": 0.8 }));
+        assert_eq!(gain["ok"], true);
+        assert_eq!(gain["result"]["decks"][0]["gain"], 0.8);
+        assert!(push.unwrap().contains("state_changed"));
+
+        // Alias que envía la UI de mezcla.
+        let (volume, _) = call(&state, "set_volume", json!({ "deck": 2, "volume": 0.6 }));
+        assert_eq!(volume["ok"], true);
+        assert_eq!(volume["result"]["decks"][1]["gain"], 0.6);
+
+        let (eq, _) = call(
+            &state,
+            "set_eq",
+            json!({ "deck": 2, "band": "high", "value": 0.3 }),
+        );
+        assert_eq!(eq["result"]["decks"][1]["eq"]["high"], 0.3);
+
+        let (cross, _) = call(&state, "set_crossfader", json!({ "value": 0.25 }));
+        assert_eq!(cross["result"]["crossfader"], 0.25);
+
+        let (cued, _) = call(&state, "cue", json!({ "deck": 1 }));
+        assert_eq!(cued["result"]["decks"][0]["position_frames"], 0);
+
+        call(&state, "set_bpm", json!({ "deck": 1, "bpm": 130.0 })).0;
+        let (synced, _) = call(&state, "sync", json!({ "deck": 2 }));
+        assert_eq!(synced["result"]["decks"][1]["bpm"], 130.0);
+        assert_eq!(synced["result"]["decks"][0]["id"], 1);
+        assert_eq!(synced["result"]["decks"][1]["id"], 2);
+    }
+
+    #[test]
+    fn mixxx_methods_reject_bad_params_without_mutating() {
+        let state = AppState::with_decks(2);
+
+        for (method, params) in [
+            ("set_gain", json!({ "deck": 1, "value": 1.5 })),
+            ("set_gain", json!({ "deck": 1 })),
+            ("set_eq", json!({ "deck": 1, "band": "bass", "value": 0.5 })),
+            ("set_eq", json!({ "deck": 1, "band": "low", "value": -0.1 })),
+            ("set_crossfader", json!({ "value": 2.0 })),
+            ("cue", json!({ "deck": 9 })),
+        ] {
+            let (response, push) = call(&state, method, params);
+            assert_eq!(response["ok"], false, "{method} debería fallar");
+            assert!(push.is_none(), "{method} no debe emitir push en error");
+        }
+
+        let (status, _) = call(&state, "status", json!({}));
+        assert_eq!(status["result"]["decks"][0]["gain"], 1.0);
+        assert_eq!(status["result"]["crossfader"], 0.5);
     }
 }

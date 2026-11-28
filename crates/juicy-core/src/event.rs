@@ -1,11 +1,23 @@
 use std::sync::{Arc, Mutex};
 
+use crate::state::EqBand;
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Event {
     DeckBpmChanged { deck: u8, bpm: f64 },
     DeckPlaybackChanged { deck: u8, playing: bool },
     /// Emitido por `AppState::set_track` al cargar/cambiar la pista de un deck.
     DeckTrackChanged { deck: u8, path: String },
+    /// Ganancia de un deck, normalizada a `[0, 1]`.
+    DeckGainChanged { deck: u8, value: f64 },
+    /// Banda de EQ de un deck, normalizada a `[0, 1]`.
+    DeckEqChanged { deck: u8, band: EqBand, value: f64 },
+    /// Crossfader global, normalizado a `[0, 1]` (0.5 = centro).
+    CrossfaderChanged { value: f64 },
+    /// `cue`: el cursor vuelve al cuadro 0; `playing` no se modifica.
+    DeckCued { deck: u8, position_frames: u64 },
+    /// `sync`: el BPM del deck se igualó al del otro deck.
+    DeckSynced { deck: u8, bpm: f64 },
     ControllerConnected { name: String },
     ControllerDisconnected { name: String },
     AudioStarted { sample_rate: u32 },

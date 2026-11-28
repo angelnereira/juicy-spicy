@@ -67,7 +67,6 @@ class BridgeClient implements BridgeLike {
   Timer? _reconnectTimer;
   int _nextId = 0;
   BridgeState? _state;
-  bool _connecting = false;
 
   @override
   BridgeState? get state => _state;
@@ -87,10 +86,21 @@ class BridgeClient implements BridgeLike {
   static bool get _underFlutterTest =>
       Platform.environment['FLUTTER_TEST'] == 'true';
 
+  /// Llamadas concurrentes comparten el mismo intento: `initState` conecta y
+  /// enseguida pide `status`, y sin esto el `send` ve `_socket == null`.
+  Future<void>? _connectFuture;
+
   @override
-  Future<void> connect() async {
-    if (_underFlutterTest || _connecting || _socket != null) return;
-    _connecting = true;
+  Future<void> connect() {
+    if (_underFlutterTest || _socket != null) return Future.value();
+    final inFlight = _connectFuture;
+    if (inFlight != null) return inFlight;
+    final future = _openSocket();
+    _connectFuture = future;
+    return future.whenComplete(() => _connectFuture = null);
+  }
+
+  Future<void> _openSocket() async {
     _reconnectTimer?.cancel();
     _reconnectTimer = null;
     try {
@@ -114,8 +124,6 @@ class BridgeClient implements BridgeLike {
           );
     } catch (_) {
       _scheduleReconnect();
-    } finally {
-      _connecting = false;
     }
   }
 
@@ -209,7 +217,14 @@ class BridgeClient implements BridgeLike {
     if (_underFlutterTest || (_reconnectTimer?.isActive ?? false)) return;
     _reconnectTimer = Timer(reconnectDelay, () {
       _reconnectTimer = null;
-      unawaited(connect());
+      unawaited(connect().then((_) async {
+        // Tras reconectar, refresca el estado automáticamente.
+        try {
+          await send('status');
+        } on BridgeException {
+          // El siguiente ciclo de reconexión lo reintentará.
+        }
+      }));
     });
   }
 

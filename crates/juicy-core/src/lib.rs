@@ -7,7 +7,7 @@ pub use audio::{AudioBackend, AudioConfig, AudioEngine, AudioStatus};
 pub use controller::{ControlAction, ControllerMapping, MidiMessage, MinimalMapping};
 pub use event::{Event, EventBus};
 pub use state::{
-    AppState, DeckState, StateSnapshot, DEFAULT_BPM, MAX_BPM, MIN_BPM,
+    AppState, DeckState, EqBand, EqState, StateSnapshot, DEFAULT_BPM, MAX_BPM, MIN_BPM,
 };
 
 /// Estado agregado del producto, expuesto también al servidor MCP.
