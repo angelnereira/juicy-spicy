@@ -111,6 +111,77 @@ impl AudioAnalysis {
     }
 }
 
+/// Etiquetas semánticas que no entran en [`ScannedTrack`] para no romper la
+/// API pública (y el JSON de `library_scan`). Todas son opcionales.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExtraMetadata {
+    /// Año del tag `Year`/`RecordingDate`/`ReleaseDate` (primeros 4 dígitos).
+    pub year: Option<i64>,
+    /// Fecha de lanzamiento completa (`YYYY-MM-DD` si el tag la trae).
+    pub release_date: Option<String>,
+    /// Clave musical del tag `InitialKey` (p. ej. `Am`, `8B`).
+    pub key: Option<String>,
+    /// Procedencia declarada en el tag (`EncodedBy`/`Publisher`), si existe.
+    pub source: Option<String>,
+}
+
+/// Lee las etiquetas semánticas de un archivo sin decodificar el audio.
+/// Un archivo sin etiquetas (o ilegible) devuelve campos `None`, nunca error.
+pub fn read_extra_metadata(path: impl AsRef<Path>) -> ExtraMetadata {
+    use lofty::file::TaggedFileExt;
+    use lofty::tag::{ItemKey, Tag};
+
+    let Ok(tagged) = lofty::read_from_path(path.as_ref()) else {
+        return ExtraMetadata::default();
+    };
+    let Some(tag): Option<&Tag> = tagged.primary_tag().or_else(|| tagged.first_tag()) else {
+        return ExtraMetadata::default();
+    };
+
+    let mut year = None;
+    let mut release_date = None;
+    for key in [
+        ItemKey::Year,
+        ItemKey::RecordingDate,
+        ItemKey::ReleaseDate,
+        ItemKey::OriginalReleaseDate,
+    ] {
+        let Some(raw) = tag.get_string(key).filter(|raw| !raw.trim().is_empty()) else {
+            continue;
+        };
+        let trimmed = raw.trim();
+        if release_date.is_none() && trimmed.len() >= 7 {
+            // `YYYY-MM-DD`, `YYYY-MM` o fecha ISO con hora: se conserva la
+            // parte de fecha para que la columna sea comparable como texto.
+            release_date = Some(trimmed.chars().take(10).collect());
+        }
+        if year.is_none() {
+            let digits: String = trimmed.chars().take_while(char::is_ascii_digit).collect();
+            if digits.len() >= 4 {
+                if let Ok(parsed) = digits[..4].parse::<i64>() {
+                    if (1900..=2100).contains(&parsed) {
+                        year = Some(parsed);
+                    }
+                }
+            }
+        }
+    }
+
+    ExtraMetadata {
+        year,
+        release_date,
+        key: tag
+            .get_string(ItemKey::InitialKey)
+            .filter(|value| !value.trim().is_empty())
+            .map(|value| value.trim().to_string()),
+        source: tag
+            .get_string(ItemKey::EncodedBy)
+            .or_else(|| tag.get_string(ItemKey::Publisher))
+            .filter(|value| !value.trim().is_empty())
+            .map(|value| value.trim().to_string()),
+    }
+}
+
 /// Analiza un WAV: energía RMS y BPM estimado a partir de ventanas de
 /// `ENERGY_WINDOW` muestras y los intervalos entre picos de energía.
 pub fn analyze_wav(path: &Path) -> Result<AudioAnalysis, String> {

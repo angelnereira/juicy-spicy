@@ -4,9 +4,11 @@ import 'package:flutter/material.dart';
 
 import '../../services/bridge.dart';
 import 'deck_widgets.dart';
+import 'stem_rack.dart';
 
 export 'deck_widgets.dart'
     show DeckPanel, LibraryPanel, LibraryTrack, MixerSection, kMixerDeckIds;
+export 'stem_rack.dart' show StemRack, StemDefinition;
 
 /// El daemon resuelve el asset; se le envía la ruta absoluta del repositorio.
 const String kDemoTrackPath =
@@ -110,8 +112,7 @@ class _DeckPageState extends State<DeckPage> {
     ];
   }
 
-  int _deckId(Map<String, dynamic> deck) =>
-      (deck['id'] as num?)?.toInt() ?? 1;
+  int _deckId(Map<String, dynamic> deck) => (deck['id'] as num?)?.toInt() ?? 1;
 
   double _bpmOf(Map<String, dynamic> deck) {
     final id = _deckId(deck);
@@ -132,10 +133,7 @@ class _DeckPageState extends State<DeckPage> {
 
   Future<void> _send(String method, [Map<String, dynamic>? params]) async {
     try {
-      await widget.bridge.send(
-        method,
-        params ?? const <String, dynamic>{},
-      );
+      await widget.bridge.send(method, params ?? const <String, dynamic>{});
       if (mounted && _message != null) setState(() => _message = null);
     } catch (error) {
       if (mounted) setState(() => _message = '$method: $error');
@@ -145,10 +143,7 @@ class _DeckPageState extends State<DeckPage> {
   /// Comandos del mezclador que el daemon quizá aún no implemente: se envían
   /// igual y un `ok:false` se degrada a un aviso local sin romper la mesa.
   /// Los controles siguen activos localmente aunque el daemon no responda.
-  Future<void> _sendMixer(
-    String method,
-    Map<String, dynamic> params,
-  ) async {
+  Future<void> _sendMixer(String method, Map<String, dynamic> params) async {
     try {
       await widget.bridge.send(method, params);
       if (mounted && _mixerNotice != null) {
@@ -179,6 +174,7 @@ class _DeckPageState extends State<DeckPage> {
     BuildContext context,
     Map<String, dynamic> deck, {
     required double waveformHeight,
+    required bool compact,
   }) {
     final id = _deckId(deck);
     final bpm = _bpmOf(deck);
@@ -188,15 +184,16 @@ class _DeckPageState extends State<DeckPage> {
       trackLabel: _trackLabel(deck),
       bpm: bpm,
       playing: deck['playing'] == true,
-      waveformHeight: waveformHeight,
-      onPlay: () => unawaited(_send(
-            deck['playing'] == true ? 'pause' : 'play',
-            <String, dynamic>{'deck': id},
-          )),
-      onCue: () => unawaited(_cue(id)),
-      onSync: () => unawaited(
-        _sendMixer('sync', <String, dynamic>{'deck': id}),
+      waveformHeight: compact ? 72 : waveformHeight,
+      compact: compact,
+      onPlay: () => unawaited(
+        _send(deck['playing'] == true ? 'pause' : 'play', <String, dynamic>{
+          'deck': id,
+        }),
       ),
+      onCue: () => unawaited(_cue(id)),
+      onSync: () =>
+          unawaited(_sendMixer('sync', <String, dynamic>{'deck': id})),
       onRateChanged: (value) => setState(() => _localBpm[id] = value),
       onRateChangeEnd: (value) => unawaited(
         _send('set_bpm', <String, dynamic>{'deck': id, 'bpm': value}),
@@ -207,9 +204,8 @@ class _DeckPageState extends State<DeckPage> {
       onLoop: (beats) => unawaited(
         _sendMixer('loop', <String, dynamic>{'deck': id, 'beats': beats}),
       ),
-      onReloop: () => unawaited(
-        _sendMixer('reloop', <String, dynamic>{'deck': id}),
-      ),
+      onReloop: () =>
+          unawaited(_sendMixer('reloop', <String, dynamic>{'deck': id})),
       // El daemon no expone `set_rate`: el rate se traduce a BPM y viaja por
       // `set_bpm`, que sí está en el contrato.
       onRatePercent: (rate) => unawaited(
@@ -268,145 +264,211 @@ class _DeckPageState extends State<DeckPage> {
       builder: (context, constraints) {
         final decks = _visibleDecks();
         final wide = constraints.maxWidth >= 900 && decks.length <= 2;
+        // La mesa compacta se activa en ventanas de escritorio con biblioteca
+        // (MIXER); WAVEFORMS y 4 DECKS conservan su forma de onda amplia.
+        final compact = widget.showLibrary && constraints.maxHeight >= 560;
+
+        // Bajo cada deck se apila su rack de cuatro stems.
         final panels = <Widget>[
           for (final deck in decks)
-            _buildDeckPanel(
-              context,
-              deck,
-              waveformHeight: widget.waveformHeight,
+            Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                _buildDeckPanel(
+                  context,
+                  deck,
+                  waveformHeight: widget.waveformHeight,
+                  compact: compact,
+                ),
+                SizedBox(height: compact ? 4 : 8),
+                StemRack(
+                  deck: _deckId(deck),
+                  bridge: widget.bridge,
+                  compact: compact,
+                ),
+              ],
             ),
         ];
+
+        final status = Row(
+          children: [
+            KeyedSubtree(
+              key: const Key('bridge-connection'),
+              child: Semantics(
+                label: 'bridge-connection',
+                container: true,
+                child: Chip(
+                  avatar: Icon(
+                    connected ? Icons.link : Icons.link_off,
+                    size: 18,
+                    color: connected
+                        ? colors.onPrimaryContainer
+                        : colors.onErrorContainer,
+                  ),
+                  backgroundColor: connected
+                      ? colors.primaryContainer
+                      : colors.errorContainer,
+                  label: Text(connected ? 'Conectado' : 'Sin conexión'),
+                ),
+              ),
+            ),
+            const Spacer(),
+            Semantics(
+              label: 'load-demo',
+              button: true,
+              child: FilledButton.tonalIcon(
+                key: const Key('load-demo'),
+                onPressed: () => unawaited(
+                  _send('load_track', <String, dynamic>{
+                    'deck': 1,
+                    'path': kDemoTrackPath,
+                  }),
+                ),
+                icon: const Icon(Icons.audiotrack),
+                label: const Text('Cargar demo'),
+              ),
+            ),
+          ],
+        );
+
+        final children = <Widget>[
+          status,
+          if (_message != null) ...[
+            const SizedBox(height: 12),
+            Text(
+              _message!,
+              key: const Key('bridge-error'),
+              style: TextStyle(color: colors.error),
+            ),
+          ],
+          if (_mixerNotice != null) ...[
+            const SizedBox(height: 12),
+            Text(
+              _mixerNotice!,
+              key: const Key('mixer-notice'),
+              style: TextStyle(color: colors.secondary),
+            ),
+          ],
+          const SizedBox(height: 12),
+          _decksLayout(panels, wide: wide),
+          const SizedBox(height: 12),
+          MixerSection(
+            decks: decks.map(_deckId).toList(growable: false),
+            compact: compact,
+            onCrossfader: (value) => unawaited(
+              _sendMixer('set_crossfader', <String, dynamic>{'value': value}),
+            ),
+            onChannel: (deck, value) => unawaited(
+              _sendMixer('set_volume', <String, dynamic>{
+                'deck': deck,
+                'volume': value,
+              }),
+            ),
+            onEq: (deck, band, value) => unawaited(
+              _sendMixer('set_eq', <String, dynamic>{
+                'deck': deck,
+                'band': band,
+                'value': value,
+              }),
+            ),
+            onGain: (deck, value) => unawaited(
+              _sendMixer('set_gain', <String, dynamic>{
+                'deck': deck,
+                'value': value,
+              }),
+            ),
+            onOutput: (output, on) => unawaited(
+              _sendMixer('set_output', <String, dynamic>{
+                'output': output,
+                'on': on,
+              }),
+            ),
+            onFxSelect: (deck, unit) => unawaited(
+              _sendMixer('set_fx_unit', <String, dynamic>{
+                'deck': deck,
+                'unit': unit,
+              }),
+            ),
+          ),
+        ];
+
+        Widget libraryPanel() => LibraryPanel(
+          bridge: widget.bridge,
+          compact: compact,
+          tracks: const <LibraryTrack>[
+            LibraryTrack(
+              title: 'Dancehall Planet',
+              artist: 'juicy-spicy.mix',
+              album: 'Sunset Sessions',
+              bpm: 128,
+              duration: '3:42',
+            ),
+            LibraryTrack(
+              title: 'Rakatakata',
+              artist: 'Kafu Banton',
+              album: 'Latino Mix',
+              bpm: 136,
+              duration: '4:08',
+            ),
+            LibraryTrack(
+              title: 'La Cumbia de Don Mar',
+              artist: 'Varios',
+              album: 'Colección',
+              bpm: 98,
+              duration: '3:17',
+            ),
+          ],
+        );
+
+        // En escritorio mesa y biblioteca conviven sin scroll externo. La
+        // biblioteca recibe ~34% de la altura disponible (220-260 lógicos) y
+        // la mesa el resto; el scroll es interno en la tabla y en la mesa.
+        if (compact) {
+          final libraryHeight = (constraints.maxHeight * 0.32).clamp(
+            220.0,
+            260.0,
+          );
+          final deskHeight = constraints.maxHeight - libraryHeight;
+          return Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              SizedBox(
+                height: deskHeight,
+                child: SingleChildScrollView(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 12,
+                    vertical: 6,
+                  ),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: children,
+                  ),
+                ),
+              ),
+              SizedBox(
+                height: libraryHeight,
+                child: Padding(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 12,
+                    vertical: 4,
+                  ),
+                  child: libraryPanel(),
+                ),
+              ),
+            ],
+          );
+        }
 
         return SingleChildScrollView(
           padding: const EdgeInsets.all(16),
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
-              Row(
-                children: [
-                  KeyedSubtree(
-                    key: const Key('bridge-connection'),
-                    child: Semantics(
-                      label: 'bridge-connection',
-                      container: true,
-                      child: Chip(
-                        avatar: Icon(
-                          connected ? Icons.link : Icons.link_off,
-                          size: 18,
-                          color: connected
-                              ? colors.onPrimaryContainer
-                              : colors.onErrorContainer,
-                        ),
-                        backgroundColor: connected
-                            ? colors.primaryContainer
-                            : colors.errorContainer,
-                        label: Text(connected ? 'Conectado' : 'Sin conexión'),
-                      ),
-                    ),
-                  ),
-                  const Spacer(),
-                  Semantics(
-                    label: 'load-demo',
-                    button: true,
-                    child: FilledButton.tonalIcon(
-                      key: const Key('load-demo'),
-                      onPressed: () => unawaited(
-                        _send('load_track', <String, dynamic>{
-                          'deck': 1,
-                          'path': kDemoTrackPath,
-                        }),
-                      ),
-                      icon: const Icon(Icons.audiotrack),
-                      label: const Text('Cargar demo'),
-                    ),
-                  ),
-                ],
-              ),
-              if (_message != null) ...[
-                const SizedBox(height: 12),
-                Text(
-                  _message!,
-                  key: const Key('bridge-error'),
-                  style: TextStyle(color: colors.error),
-                ),
-              ],
-              if (_mixerNotice != null) ...[
-                const SizedBox(height: 12),
-                Text(
-                  _mixerNotice!,
-                  key: const Key('mixer-notice'),
-                  style: TextStyle(color: colors.secondary),
-                ),
-              ],
-              const SizedBox(height: 12),
-              _decksLayout(panels, wide: wide),
-              const SizedBox(height: 12),
-              MixerSection(
-                decks: decks.map(_deckId).toList(growable: false),
-                onCrossfader: (value) => unawaited(
-                  _sendMixer('set_crossfader', <String, dynamic>{
-                    'value': value,
-                  }),
-                ),
-                onChannel: (deck, value) => unawaited(
-                  _sendMixer('set_volume', <String, dynamic>{
-                    'deck': deck,
-                    'volume': value,
-                  }),
-                ),
-                onEq: (deck, band, value) => unawaited(
-                  _sendMixer('set_eq', <String, dynamic>{
-                    'deck': deck,
-                    'band': band,
-                    'value': value,
-                  }),
-                ),
-                onGain: (deck, value) => unawaited(
-                  _sendMixer('set_gain', <String, dynamic>{
-                    'deck': deck,
-                    'value': value,
-                  }),
-                ),
-                onOutput: (output, on) => unawaited(
-                  _sendMixer('set_output', <String, dynamic>{
-                    'output': output,
-                    'on': on,
-                  }),
-                ),
-                onFxSelect: (deck, unit) => unawaited(
-                  _sendMixer('set_fx_unit', <String, dynamic>{
-                    'deck': deck,
-                    'unit': unit,
-                  }),
-                ),
-              ),
+              ...children,
               if (widget.showLibrary) ...[
                 const SizedBox(height: 12),
-                const LibraryPanel(
-                  tracks: <LibraryTrack>[
-                    LibraryTrack(
-                      title: 'Dancehall Planet',
-                      artist: 'juicy-spicy.mix',
-                      album: 'Sunset Sessions',
-                      bpm: 128,
-                      duration: '3:42',
-                    ),
-                    LibraryTrack(
-                      title: 'Rakatakata',
-                      artist: 'Kafu Banton',
-                      album: 'Latino Mix',
-                      bpm: 136,
-                      duration: '4:08',
-                    ),
-                    LibraryTrack(
-                      title: 'La Cumbia de Don Mar',
-                      artist: 'Varios',
-                      album: 'Colección',
-                      bpm: 98,
-                      duration: '3:17',
-                    ),
-                  ],
-                ),
+                libraryPanel(),
               ],
             ],
           ),

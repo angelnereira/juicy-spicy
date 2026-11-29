@@ -9,6 +9,7 @@ members = [
     "crates/juicy-ytmusic",
     "crates/juicy-format",
     "crates/juicy-library",
+    "crates/juicy-db",
     "crates/juicy-midi",
 ]
 

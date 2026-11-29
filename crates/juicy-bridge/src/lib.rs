@@ -32,18 +32,31 @@
 //! `load_track`/`library_load` decodifican la ruta real (MP3, WAV, FLAC, OGG o
 //! M4A) y cargan el clip en un backend CPAL por deck que vive durante todo el
 //! `serve`. Los controles de deck actúan también sobre ese backend real.
+//!
+//! M4 añade la capa de datos (`juicy-db`) y los stems:
+//! `db_import_folder`, `db_query`, `db_playlist_create`, `db_playlist_add`,
+//! `db_track_update`, `db_list_folders`, `db_stats`, `stem_set` y `stems_get`.
+//! La base se abre lazy en el hilo de control con la ruta de `JUICY_DB_PATH`;
+//! `stem_set` emite `stems_changed` a los demás clientes. Los stems y los
+//! datos de biblioteca **no** se incluyen en `status` para que el snapshot no
+//! crezca con una consulta SQLite en cada petición: se leen con los métodos
+//! dedicados. El motor en vivo es `bands`; `demucs` queda como adaptador.
 
-use juicy_audio::{has_output_device, AudioClip, CpalBackend, MasterRecorder};
+use juicy_audio::{
+    has_output_device, AudioClip, CpalBackend, MasterRecorder, Stem, StemState, BAND_ENGINE,
+};
 use juicy_core::{
     recording_path, AppState, AudioBackend, AudioConfig, EffectKind, EffectState, EqBand, Settings,
     HOTCUE_COUNT,
 };
+use juicy_db::{Db, TrackChanges, TrackFilters};
 use serde::Deserialize;
 use serde_json::{json, Value};
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
 use std::net::{TcpListener, TcpStream, ToSocketAddrs};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -84,6 +97,70 @@ pub type SharedRecorder = Arc<MasterRecorder>;
 #[allow(clippy::arc_with_non_send_sync)]
 pub fn new_backends() -> DeckBackends {
     Arc::new(Mutex::new(HashMap::new()))
+}
+
+thread_local! {
+    /// Conexión SQLite del hilo de control (o del hilo de un test). Se reabre
+    /// si `JUICY_DB_PATH` cambia entre peticiones, para que cada daemon use su
+    /// propia base sin arrastrar la de otro proceso.
+    static THREAD_DB: RefCell<Option<(PathBuf, Db)>> = const { RefCell::new(None) };
+}
+
+/// Ejecuta `action` sobre la base del hilo, abriéndola bajo demanda.
+fn with_db<T>(action: impl FnOnce(&Db) -> Result<T, String>) -> Result<T, String> {
+    THREAD_DB.with(|slot| {
+        let mut guard = slot.borrow_mut();
+        let path = juicy_db::db_path();
+        if guard.as_ref().is_none_or(|(opened, _)| *opened != path) {
+            let db = Db::open_at(&path)?;
+            *guard = Some((path, db));
+        }
+        let (_, db) = guard.as_ref().expect("base recién abierta");
+        action(db)
+    })
+}
+
+/// Asegura que exista un backend para el deck, sin abrir dispositivo de audio.
+/// Los controles de stems funcionan aunque todavía no se haya cargado una
+/// pista (el banco vive en el backend, no en el stream).
+fn ensure_backend(backends: &DeckBackends, deck: u8) -> Result<(), String> {
+    let mut map = backends
+        .lock()
+        .map_err(|_| "el gestor de backends está envenenado".to_string())?;
+    map.entry(deck).or_insert_with(CpalBackend::new);
+    Ok(())
+}
+
+/// Fija un stem en el backend del deck indicado: `set_stem(deck, stem, gain, on)`.
+/// Expuesto públicamente para que el daemon y las pruebas compartan la misma
+/// ruta de control que el método TCP `stem_set`.
+pub fn set_stem(
+    backends: &DeckBackends,
+    deck: u8,
+    stem: Stem,
+    gain: f32,
+    on: bool,
+) -> Result<Vec<StemState>, String> {
+    let mut map = backends
+        .lock()
+        .map_err(|_| "el gestor de backends está envenenado".to_string())?;
+    let backend = map.entry(deck).or_insert_with(CpalBackend::new);
+    backend.set_stem(stem, gain, on);
+    Ok(backend.stems())
+}
+
+/// Estados de stems del deck en forma JSON.
+fn stems_value(deck: u8, states: &[StemState]) -> Value {
+    json!({
+        "deck": deck,
+        "engine": BAND_ENGINE,
+        "stems": states.iter().map(|state| json!({
+            "stem": state.stem.as_str(),
+            "label": state.stem.band_label(),
+            "gain": state.gain,
+            "on": state.on,
+        })).collect::<Vec<_>>(),
+    })
 }
 
 /// Enlaza `addr` y atiende conexiones hasta que el listener se cierra.
@@ -752,6 +829,138 @@ fn dispatch(
                 .map_err(|e| format!("no se pudieron serializar las pistas: {e}"))?;
             Ok((result, None))
         }
+        // ---- M4: capa de datos relacional/semántica -----------------------
+        "db_import_folder" => {
+            let path = params
+                .get("path")
+                .and_then(Value::as_str)
+                .ok_or_else(|| "path requerido (carpeta a importar)".to_string())?;
+            if path.trim().is_empty() {
+                return Err("path no puede estar vacío".to_string());
+            }
+            let summary = with_db(|db| db.import_folder(path))?;
+            let result = serde_json::to_value(summary)
+                .map_err(|e| format!("no se pudo serializar la importación: {e}"))?;
+            db_changed_result(result)
+        }
+        "db_query" => {
+            let raw = params.get("filters").cloned().unwrap_or_else(|| json!({}));
+            if !raw.is_object() {
+                return Err("filters debe ser un objeto".to_string());
+            }
+            let filters: TrackFilters = serde_json::from_value(raw)
+                .map_err(|e| format!("filters inválidos: {e}"))?;
+            if filters.limit.is_some_and(|limit| limit < 1) {
+                return Err("limit debe ser al menos 1".to_string());
+            }
+            if filters.offset.is_some_and(|offset| offset < 0) {
+                return Err("offset no puede ser negativo".to_string());
+            }
+            let tracks = with_db(|db| db.query_tracks(filters))?;
+            let result = serde_json::to_value(tracks)
+                .map_err(|e| format!("no se pudieron serializar las pistas: {e}"))?;
+            Ok((result, None))
+        }
+        "db_playlist_create" => {
+            let name = params
+                .get("name")
+                .and_then(Value::as_str)
+                .ok_or_else(|| "name requerido".to_string())?;
+            let source_url = parse_optional_str_field(params, "source_url")?;
+            let playlist_id = parse_optional_str_field(params, "playlist_id")?;
+            let playlist = with_db(|db| {
+                db.create_playlist(name, source_url.as_deref(), playlist_id.as_deref())
+            })?;
+            let result = serde_json::to_value(playlist)
+                .map_err(|e| format!("no se pudo serializar la playlist: {e}"))?;
+            db_changed_result(result)
+        }
+        "db_playlist_add" => {
+            let playlist = params
+                .get("playlist")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+                .or_else(|| params.get("playlist").and_then(Value::as_u64).map(|id| id.to_string()))
+                .ok_or_else(|| "playlist requerido (id o nombre)".to_string())?;
+            let track_path = params
+                .get("track_path")
+                .and_then(Value::as_str)
+                .ok_or_else(|| "track_path requerido".to_string())?;
+            let position = match params.get("position") {
+                None | Some(Value::Null) => None,
+                Some(value) => Some(
+                    value
+                        .as_i64()
+                        .filter(|position| *position >= 1)
+                        .ok_or_else(|| "position debe ser un entero >= 1".to_string())?,
+                ),
+            };
+            with_db(|db| db.add_track_to_playlist(&playlist, track_path, position))?;
+            db_changed_result(json!({ "playlist": playlist, "track_path": track_path, "position": position }))
+        }
+        "db_track_update" => {
+            let path = params
+                .get("path")
+                .and_then(Value::as_str)
+                .ok_or_else(|| "path requerido".to_string())?;
+            let raw = params
+                .get("changes")
+                .filter(|value| value.is_object())
+                .ok_or_else(|| "changes debe ser un objeto".to_string())?;
+            let changes: TrackChanges = serde_json::from_value(raw.clone())
+                .map_err(|e| format!("changes inválidos: {e}"))?;
+            let track = with_db(|db| db.update_track(path, changes))?;
+            let result = serde_json::to_value(track)
+                .map_err(|e| format!("no se pudo serializar la pista: {e}"))?;
+            db_changed_result(result)
+        }
+        "db_list_folders" => {
+            let folders = with_db(|db| db.list_folders())?;
+            let result = serde_json::to_value(folders)
+                .map_err(|e| format!("no se pudieron serializar las carpetas: {e}"))?;
+            Ok((result, None))
+        }
+        "db_stats" => {
+            let stats = with_db(|db| db.stats())?;
+            let result = serde_json::to_value(stats)
+                .map_err(|e| format!("no se pudieron serializar las estadísticas: {e}"))?;
+            Ok((result, None))
+        }
+        // ---- M4: stems en tiempo real ------------------------------------
+        "stem_set" => {
+            let deck = parse_deck(params)?;
+            let raw_stem = params
+                .get("stem")
+                .and_then(Value::as_str)
+                .ok_or_else(|| "stem requerido (bass|low_mid|high|air)".to_string())?;
+            let stem = Stem::parse(raw_stem)?;
+            let gain = params
+                .get("gain")
+                .and_then(Value::as_f64)
+                .ok_or_else(|| "gain requerido".to_string())?;
+            let on = params
+                .get("on")
+                .and_then(Value::as_bool)
+                .ok_or_else(|| "on requerido (booleano)".to_string())?;
+            let states = set_stem(backends, deck, stem, gain as f32, on)?;
+            let result = stems_value(deck, &states);
+            let push = json!({
+                "event": "stems_changed",
+                "deck": deck,
+                "stems": result["stems"],
+            });
+            let mut line = serde_json::to_string(&push)
+                .map_err(|e| format!("no se pudo serializar el evento: {e}"))?;
+            line.push('\n');
+            Ok((result, Some(line)))
+        }
+        "stems_get" => {
+            let deck = parse_deck(params)?;
+            ensure_backend(backends, deck)?;
+            let states = with_backend(backends, deck, |backend| backend.stems())
+                .ok_or_else(|| format!("backend del deck {deck} no disponible"))?;
+            Ok((stems_value(deck, &states), None))
+        }
         other => Err(format!("method desconocido: {other}")),
     }
 }
@@ -843,6 +1052,14 @@ fn changed_with_result(state: &AppState, result: Value) -> Result<(Value, Option
     Ok((result, Some(line)))
 }
 
+/// Push ligero cuando cambia la base de datos (la UI recarga su consulta).
+fn db_changed_result(result: Value) -> Result<(Value, Option<String>), String> {
+    let mut line = serde_json::to_string(&json!({ "event": "db_changed" }))
+        .map_err(|e| format!("no se pudo serializar el evento: {e}"))?;
+    line.push('\n');
+    Ok((result, Some(line)))
+}
+
 /// Claves aceptadas por `settings_set` (en forma `key/value` o a la vez).
 const SETTING_KEYS: &[&str] = &[
     "bridge_host",
@@ -928,6 +1145,15 @@ fn parse_optional_string(value: &Value, name: &str) -> Result<Option<String>, St
         Ok(None)
     } else {
         parse_string(value, name).map(Some)
+    }
+}
+
+/// Campo de texto opcional: ausente o `null` ⇒ `None`; otro tipo ⇒ error.
+fn parse_optional_str_field(params: &Value, key: &str) -> Result<Option<String>, String> {
+    match params.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(value)) => Ok(Some(value.clone())),
+        Some(_) => Err(format!("{key} debe ser una cadena o null")),
     }
 }
 

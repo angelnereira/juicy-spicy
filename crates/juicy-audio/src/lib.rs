@@ -18,8 +18,13 @@
 //! señal para que el control sea audible y verificable sin DSP adicional.
 
 pub mod recorder;
+pub mod stems;
 
 pub use recorder::{MasterRecorder, MAX_SLOTS, RING_FRAMES};
+pub use stems::{
+    check_demucs, BandSeparator, DemucsSeparator, Stem, StemBank, StemSeparator, StemState,
+    BAND_ENGINE, CROSSOVER_HZ, DEMUC_EXECUTABLE,
+};
 
 use std::fs::File;
 use std::io::{Cursor, Read};
@@ -224,6 +229,7 @@ struct Playback {
     loop_on: Arc<AtomicBool>,
     loop_start: Arc<AtomicUsize>,
     loop_end: Arc<AtomicUsize>,
+    stems: StemBank,
     recorder_ref: Arc<Mutex<Option<(Arc<MasterRecorder>, usize)>>>,
 }
 
@@ -256,6 +262,8 @@ where
     let loop_valid = loop_on && loop_start < loop_end && loop_end <= frames;
     let mode = pb.filter.mode.load(Ordering::Relaxed);
     let alpha = f32::from_bits(pb.filter.alpha_bits.load(Ordering::Relaxed));
+    // Coeficientes del cross-over de stems: una vez por callback, no por muestra.
+    let stem_alphas = pb.stems.alphas(sample_rate);
 
     for frame in data.chunks_mut(channels) {
         let position = (cursor as f64 * ratio) % frames as f64;
@@ -283,6 +291,8 @@ where
                 pb.filter.x_prev[channel].store(value.to_bits(), Ordering::Relaxed);
                 value = y;
             }
+            // Stems: cuatro bandas con ganancia/mute atómicos por deck.
+            value = pb.stems.apply(value, channel, stem_alphas);
             value *= gain;
             if channel < 2 {
                 master[channel] = value;
@@ -335,6 +345,7 @@ pub struct CpalBackend {
     loop_on: Arc<AtomicBool>,
     loop_start: Arc<AtomicUsize>,
     loop_end: Arc<AtomicUsize>,
+    stems: StemBank,
     recorder_ref: Arc<Mutex<Option<(Arc<MasterRecorder>, usize)>>>,
 }
 
@@ -362,6 +373,7 @@ impl CpalBackend {
             loop_on: Arc::new(AtomicBool::new(false)),
             loop_start: Arc::new(AtomicUsize::new(0)),
             loop_end: Arc::new(AtomicUsize::new(0)),
+            stems: StemBank::default(),
             recorder_ref: Arc::new(Mutex::new(None)),
         }
     }
@@ -377,6 +389,7 @@ impl CpalBackend {
             loop_on: Arc::clone(&self.loop_on),
             loop_start: Arc::clone(&self.loop_start),
             loop_end: Arc::clone(&self.loop_end),
+            stems: self.stems.clone(),
             recorder_ref: Arc::clone(&self.recorder_ref),
         })
     }
@@ -570,6 +583,35 @@ impl CpalBackend {
         self.loop_on.load(Ordering::Acquire)
     }
 
+    /// Fija la ganancia y el mute de un stem de **este** deck.
+    ///
+    /// El número de deck se resuelve en el puente (`settings`/`stem_set`):
+    /// cada `CpalBackend` es un deck y tiene su propio `StemBank`, por lo que
+    /// los controles de uno no afectan a los demás.
+    pub fn set_stem(&self, stem: Stem, gain: f32, on: bool) {
+        self.stems.set(stem, gain, on);
+    }
+
+    /// Estados de los cuatro stems de este deck (en orden de banda).
+    pub fn stems(&self) -> Vec<StemState> {
+        self.stems.states()
+    }
+
+    /// Banco de stems compartido con el callback (para pruebas/inspección).
+    pub fn stem_bank(&self) -> &StemBank {
+        &self.stems
+    }
+
+    /// Activa o desactiva el procesado de bandas sin perder los controles.
+    pub fn set_stems_enabled(&self, enabled: bool) {
+        self.stems.set_enabled(enabled);
+    }
+
+    /// Motor de separación usado en tiempo real (`bands`).
+    pub fn stem_engine(&self) -> &'static str {
+        BAND_ENGINE
+    }
+
     /// Asocia este deck a un slot del grabador master (slot = deck - 1).
     /// Reconstruye el stream para que el callback vea el nuevo destino.
     pub fn attach_recorder(
@@ -665,6 +707,7 @@ mod tests {
             loop_on: Arc::new(AtomicBool::new(false)),
             loop_start: Arc::new(AtomicUsize::new(0)),
             loop_end: Arc::new(AtomicUsize::new(0)),
+            stems: StemBank::default(),
             recorder_ref: Arc::new(Mutex::new(None)),
         }
     }

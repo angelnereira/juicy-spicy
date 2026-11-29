@@ -17,7 +17,7 @@ import 'package:juicy_spicy/theme.dart';
 /// Doble de [BridgeLike]: registra comandos y emite estados sin abrir sockets.
 class FakeBridge implements BridgeLike {
   FakeBridge({Map<String, dynamic>? state, this.connected = true})
-      : state = state ?? <String, dynamic>{};
+    : state = state ?? <String, dynamic>{};
 
   @override
   Map<String, dynamic>? state;
@@ -37,6 +37,10 @@ class FakeBridge implements BridgeLike {
 
   @override
   Stream<bool> get connectionChanges => _connections.stream;
+
+  @override
+  Stream<Map<String, dynamic>> get dbChanges =>
+      const Stream<Map<String, dynamic>>.empty();
 
   @override
   Future<void> connect() async {
@@ -67,8 +71,9 @@ class FakeBridge implements BridgeLike {
   List<String> get methods =>
       calls.map((call) => call.method).toList(growable: false);
 
-  List<({String method, Map<String, dynamic>? params})> callsTo(String method) =>
-      calls.where((call) => call.method == method).toList(growable: false);
+  List<({String method, Map<String, dynamic>? params})> callsTo(
+    String method,
+  ) => calls.where((call) => call.method == method).toList(growable: false);
 }
 
 /// Snapshot con dos decks (ids 1 y 2), como el que publica el daemon.
@@ -101,12 +106,14 @@ Map<String, dynamic> snapshot({
 }
 
 Widget wrap(Widget child) => MaterialApp(
-      theme: JuicyTheme.dark,
-      home: Scaffold(body: child),
-    );
+  theme: JuicyTheme.dark,
+  home: Scaffold(body: child),
+);
 
 void main() {
-  testWidgets('la app muestra juicy-spicy sin daemon corriendo', (tester) async {
+  testWidgets('la app muestra juicy-spicy sin daemon corriendo', (
+    tester,
+  ) async {
     await tester.pumpWidget(JuicyApp(bridge: FakeBridge()));
     expect(find.text('juicy-spicy'), findsWidgets);
   });
@@ -122,12 +129,9 @@ void main() {
     expect(find.text('demo.wav'), findsOneWidget);
     expect(find.text('Conectado'), findsOneWidget);
 
-    fake.emit(snapshot(
-      bpm: 160,
-      bpm2: 175,
-      track: 'otra.wav',
-      track2: 'otra2.wav',
-    ));
+    fake.emit(
+      snapshot(bpm: 160, bpm2: 175, track: 'otra.wav', track2: 'otra2.wav'),
+    );
     await tester.pumpAndSettle();
     expect(find.text('160 BPM'), findsOneWidget);
     expect(find.text('175 BPM'), findsOneWidget);
@@ -135,7 +139,9 @@ void main() {
     expect(find.text('otra2.wav'), findsOneWidget);
   });
 
-  testWidgets('pulsar Play del deck 1 envía play con el deck 1', (tester) async {
+  testWidgets('pulsar Play del deck 1 envía play con el deck 1', (
+    tester,
+  ) async {
     final fake = FakeBridge(state: snapshot());
     await tester.pumpWidget(wrap(DeckPage(bridge: fake)));
     await tester.pumpAndSettle();
@@ -149,8 +155,9 @@ void main() {
     expect(play.single.params, <String, dynamic>{'deck': 1});
   });
 
-  testWidgets('aparecen los dos decks y deck-2-play envía play con deck 2',
-      (tester) async {
+  testWidgets('aparecen los dos decks y deck-2-play envía play con deck 2', (
+    tester,
+  ) async {
     final semantics = tester.ensureSemantics();
     final fake = FakeBridge(
       state: snapshot(track: 'demo.wav', track2: 'otra.wav'),
@@ -194,10 +201,10 @@ void main() {
 
     final load = fake.callsTo('load_track');
     expect(load, hasLength(1));
-    expect(
-      load.single.params,
-      <String, dynamic>{'deck': 1, 'path': kDemoTrackPath},
-    );
+    expect(load.single.params, <String, dynamic>{
+      'deck': 1,
+      'path': kDemoTrackPath,
+    });
   });
 
   testWidgets('el slider de BPM envía set_bpm al deck 1', (tester) async {
@@ -213,7 +220,9 @@ void main() {
     expect(setBpm.single.params?['deck'], 1);
   });
 
-  testWidgets('el crossfader envía set_crossfader por el bridge', (tester) async {
+  testWidgets('el crossfader envía set_crossfader por el bridge', (
+    tester,
+  ) async {
     final fake = FakeBridge(state: snapshot());
     await tester.pumpWidget(wrap(DeckPage(bridge: fake)));
     await tester.pumpAndSettle();
@@ -228,8 +237,9 @@ void main() {
     expect(crossfader.single.params?.containsKey('value'), isTrue);
   });
 
-  testWidgets('un fallo del bridge al importar YT se muestra sin excepción',
-      (tester) async {
+  testWidgets('un fallo del bridge al importar YT se muestra sin excepción', (
+    tester,
+  ) async {
     final service = YtMusicService(bridge: _ThrowingYtBridge());
     await tester.pumpWidget(wrap(YtMusicPage(service: service)));
     await tester.pumpAndSettle();
@@ -241,8 +251,9 @@ void main() {
     expect(find.textContaining('sin token'), findsOneWidget);
   });
 
-  testWidgets('Ajustes lee settings_get y envía settings_set al guardar',
-      (tester) async {
+  testWidgets('Ajustes lee settings_get y envía settings_set al guardar', (
+    tester,
+  ) async {
     final semantics = tester.ensureSemantics();
     final fake = FakeBridge(
       state: <String, dynamic>{
@@ -274,8 +285,9 @@ void main() {
     semantics.dispose();
   });
 
-  testWidgets('Biblioteca envía library_scan con la ruta de la carpeta',
-      (tester) async {
+  testWidgets('Biblioteca envía library_scan con la ruta de la carpeta', (
+    tester,
+  ) async {
     final semantics = tester.ensureSemantics();
     final fake = FakeBridge();
     await tester.pumpWidget(wrap(LocalLibraryPage(bridge: fake)));
@@ -291,8 +303,9 @@ void main() {
     semantics.dispose();
   });
 
-  testWidgets('Proyectos envía project_open con la ruta del .jsmx',
-      (tester) async {
+  testWidgets('Proyectos envía project_open con la ruta del .jsmx', (
+    tester,
+  ) async {
     final semantics = tester.ensureSemantics();
     final fake = FakeBridge();
     await tester.pumpWidget(wrap(ProjectsPage(bridge: fake)));
@@ -308,8 +321,9 @@ void main() {
     semantics.dispose();
   });
 
-  testWidgets('la barra Mixxx expone pestañas, REC, ON AIR y SETTINGS',
-      (tester) async {
+  testWidgets('la barra Mixxx expone pestañas, REC, ON AIR y SETTINGS', (
+    tester,
+  ) async {
     final semantics = tester.ensureSemantics();
     final fake = FakeBridge(state: snapshot());
     await tester.pumpWidget(JuicyApp(bridge: fake));
@@ -328,8 +342,9 @@ void main() {
     semantics.dispose();
   });
 
-  testWidgets('BIG LIBRARY, EFFECTS, SAMPLES y MIC/AUX abren sus vistas',
-      (tester) async {
+  testWidgets('BIG LIBRARY, EFFECTS, SAMPLES y MIC/AUX abren sus vistas', (
+    tester,
+  ) async {
     final fake = FakeBridge(state: snapshot());
     await tester.pumpWidget(JuicyApp(bridge: fake));
     await tester.pumpAndSettle();
@@ -365,8 +380,9 @@ void main() {
     }
   });
 
-  testWidgets('SETTINGS conserva accesibles las páginas funcionales previas',
-      (tester) async {
+  testWidgets('SETTINGS conserva accesibles las páginas funcionales previas', (
+    tester,
+  ) async {
     final fake = FakeBridge(state: snapshot());
     await tester.pumpWidget(JuicyApp(bridge: fake));
     await tester.pumpAndSettle();
@@ -392,8 +408,9 @@ void main() {
     expect(find.byKey(const Key('project-open')), findsOneWidget);
   });
 
-  testWidgets('los hotcues de cada deck envían hotcue con deck y n',
-      (tester) async {
+  testWidgets('los hotcues de cada deck envían hotcue con deck y n', (
+    tester,
+  ) async {
     final semantics = tester.ensureSemantics();
     final fake = FakeBridge(state: snapshot());
     await tester.pumpWidget(wrap(DeckPage(bridge: fake)));
@@ -417,8 +434,9 @@ void main() {
     semantics.dispose();
   });
 
-  testWidgets('los loops de cada deck envían loop con deck y beats',
-      (tester) async {
+  testWidgets('los loops de cada deck envían loop con deck y beats', (
+    tester,
+  ) async {
     final semantics = tester.ensureSemantics();
     final fake = FakeBridge(state: snapshot());
     await tester.pumpWidget(wrap(DeckPage(bridge: fake)));
@@ -444,8 +462,9 @@ void main() {
     semantics.dispose();
   });
 
-  testWidgets('FX 1 y FX 2 envían set_effect con unit, effect y on',
-      (tester) async {
+  testWidgets('FX 1 y FX 2 envían set_effect con unit, effect y on', (
+    tester,
+  ) async {
     final semantics = tester.ensureSemantics();
     final fake = FakeBridge();
     await tester.pumpWidget(wrap(EffectsPage(bridge: fake)));
@@ -473,8 +492,9 @@ void main() {
     semantics.dispose();
   });
 
-  testWidgets('REC envía record_start y record_stop por el bridge',
-      (tester) async {
+  testWidgets('REC envía record_start y record_stop por el bridge', (
+    tester,
+  ) async {
     final fake = FakeBridge();
     await tester.pumpWidget(JuicyApp(bridge: fake));
     await tester.pumpAndSettle();
@@ -508,8 +528,9 @@ void main() {
     semantics.dispose();
   });
 
-  testWidgets('un daemon sin hotcue degrada sin lanzar excepciones',
-      (tester) async {
+  testWidgets('un daemon sin hotcue degrada sin lanzar excepciones', (
+    tester,
+  ) async {
     final fake = _UnsupportedHotcueBridge();
     await tester.pumpWidget(wrap(DeckPage(bridge: fake)));
     await tester.pumpAndSettle();
@@ -523,6 +544,265 @@ void main() {
     expect(fake.callsTo('hotcue'), hasLength(1));
     expect(find.byKey(const Key('mixer-notice')), findsOneWidget);
   });
+
+  testWidgets('los stems envían stem_set con deck, stem, gain y on', (
+    tester,
+  ) async {
+    final semantics = tester.ensureSemantics();
+    final fake = FakeBridge(state: snapshot());
+    await tester.pumpWidget(wrap(DeckPage(bridge: fake)));
+    await tester.pumpAndSettle();
+
+    expect(find.bySemanticsLabel('stem-1-bass'), findsOneWidget);
+    expect(find.bySemanticsLabel('stem-2-air-vocal'), findsOneWidget);
+
+    final finder = find.byKey(const Key('stem-1-bass-toggle'));
+    await tester.ensureVisible(finder);
+    await tester.pumpAndSettle();
+    await tester.tap(finder);
+    await tester.pumpAndSettle();
+
+    final calls = fake.callsTo('stem_set');
+    expect(calls, hasLength(1));
+    expect(calls.single.params, <String, dynamic>{
+      'deck': 1,
+      'stem': 'bass',
+      'gain': 0.5,
+      'on': true,
+    });
+
+    // AIR/VOCAL se etiqueta `air-vocal` pero viaja como `air` (Stem::parse).
+    final air = find.byKey(const Key('stem-1-air-vocal-toggle'));
+    await tester.ensureVisible(air);
+    await tester.pumpAndSettle();
+    await tester.tap(air);
+    await tester.pumpAndSettle();
+    expect(fake.callsTo('stem_set').last.params?['stem'], 'air');
+    semantics.dispose();
+  });
+
+  testWidgets('Importar carpeta envía db_import_folder con la ruta', (
+    tester,
+  ) async {
+    final semantics = tester.ensureSemantics();
+    final fake = FakeBridge(state: snapshot());
+    await tester.pumpWidget(
+      wrap(
+        LibraryPanel(
+          tracks: const <LibraryTrack>[
+            LibraryTrack(title: 'Local', artist: 'DJ', bpm: 120),
+          ],
+          bridge: fake,
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    expect(find.bySemanticsLabel('folder-import'), findsOneWidget);
+    final finder = find.byKey(const Key('folder-import'));
+    await tester.ensureVisible(finder);
+    await tester.pumpAndSettle();
+    await tester.tap(finder);
+    await tester.pumpAndSettle();
+
+    final calls = fake.callsTo('db_import_folder');
+    expect(calls, hasLength(1));
+    expect(calls.single.params, <String, dynamic>{
+      'path': LibraryPanel.defaultImportPath,
+    });
+    semantics.dispose();
+  });
+
+  testWidgets('la tabla de biblioteca muestra las diez columnas', (
+    tester,
+  ) async {
+    final semantics = tester.ensureSemantics();
+    final fake = FakeBridge(state: snapshot());
+    await tester.pumpWidget(wrap(DeckPage(bridge: fake)));
+    await tester.pumpAndSettle();
+
+    expect(find.byKey(const Key('library-table')), findsOneWidget);
+    expect(find.bySemanticsLabel('library-table'), findsOneWidget);
+    for (final id in const <String>[
+      'title',
+      'artist',
+      'year',
+      'bpm',
+      'key',
+      'duration',
+      'date_added',
+      'release_date',
+      'album',
+      'rating',
+    ]) {
+      expect(find.bySemanticsLabel('library-col-$id'), findsOneWidget);
+    }
+    semantics.dispose();
+  });
+
+  testWidgets('Editar metadatos envía db_track_update con los cambios', (
+    tester,
+  ) async {
+    final semantics = tester.ensureSemantics();
+    final fake = FakeBridge(state: snapshot());
+    await tester.pumpWidget(wrap(DeckPage(bridge: fake)));
+    await tester.pumpAndSettle();
+
+    final finder = find.byKey(const Key('library-edit-1'));
+    await tester.ensureVisible(finder);
+    await tester.pumpAndSettle();
+    await tester.tap(finder);
+    await tester.pumpAndSettle();
+
+    await tester.enterText(find.byKey(const Key('library-edit-year')), '1999');
+    await tester.enterText(find.byKey(const Key('library-edit-key')), 'Am');
+    await tester.tap(find.byKey(const Key('library-edit-save')));
+    await tester.pumpAndSettle();
+
+    final calls = fake.callsTo('db_track_update');
+    expect(calls, hasLength(1));
+    expect(calls.single.params?['path'], isNotEmpty);
+    final changes = calls.single.params?['changes'] as Map;
+    expect(
+      changes.keys,
+      containsAll(<String>['year', 'key', 'bpm', 'title', 'artist']),
+    );
+    expect(changes['year'], 1999);
+    expect(changes['key'], 'Am');
+    semantics.dispose();
+  });
+
+  testWidgets('db_query recibe los filtros de búsqueda y de orden', (
+    tester,
+  ) async {
+    final fake = FakeBridge(state: snapshot());
+    await tester.pumpWidget(wrap(DeckPage(bridge: fake)));
+    await tester.pumpAndSettle();
+
+    await tester.enterText(
+      find.byKey(const Key('library-search')),
+      'Rakatakata',
+    );
+    await tester.pumpAndSettle();
+    final column = find.byKey(const Key('library-col-bpm'));
+    await tester.ensureVisible(column);
+    await tester.pumpAndSettle();
+    await tester.tap(column);
+    await tester.pumpAndSettle();
+
+    final calls = fake.callsTo('db_query');
+    expect(calls, isNotEmpty);
+    final filters = calls.last.params?['filters'] as Map;
+    expect(filters, containsPair('search', 'Rakatakata'));
+    expect(filters, containsPair('order_by', 'bpm'));
+    expect(filters, containsPair('desc', false));
+  });
+
+  testWidgets(
+    'un db_query que falla degrada a biblioteca local sin excepción',
+    (tester) async {
+      final fake = _FailingDbQueryBridge();
+      await tester.pumpWidget(
+        wrap(
+          LibraryPanel(
+            tracks: const <LibraryTrack>[
+              LibraryTrack(title: 'Local', artist: 'DJ', bpm: 120),
+            ],
+            bridge: fake,
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      expect(find.byKey(const Key('library-notice')), findsOneWidget);
+      expect(find.textContaining('db_query no disponible'), findsOneWidget);
+      expect(find.byKey(const Key('library-table')), findsOneWidget);
+    },
+  );
+
+  testWidgets('Importar playlist envía youtube_import con la URL', (
+    tester,
+  ) async {
+    final fake = FakeBridge(state: snapshot());
+    await tester.pumpWidget(
+      wrap(
+        LibraryPanel(
+          tracks: const <LibraryTrack>[
+            LibraryTrack(title: 'Local', artist: 'DJ', bpm: 120),
+          ],
+          bridge: fake,
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    final finder = find.byKey(const Key('playlist-import'));
+    await tester.ensureVisible(finder);
+    await tester.pumpAndSettle();
+    await tester.tap(finder);
+    await tester.pumpAndSettle();
+
+    final calls = fake.callsTo('youtube_import');
+    expect(calls, hasLength(1));
+    expect(calls.single.params?['url'], LibraryPanel.defaultPlaylistSource);
+  });
+
+  testWidgets(
+    'a 1332x819 lógicos caben juntos decks, stems, mixer y biblioteca',
+    (tester) async {
+      // Ventana X11 real: 2664x1638 físicos a escala 2x = 1332x819 lógicos.
+      tester.view.physicalSize = const Size(2664, 1638);
+      tester.view.devicePixelRatio = 2;
+      addTearDown(() {
+        tester.view.resetPhysicalSize();
+        tester.view.resetDevicePixelRatio();
+      });
+      final logical = tester.view.physicalSize / tester.view.devicePixelRatio;
+      expect(logical, const Size(1332, 819));
+
+      final fake = FakeBridge(state: snapshot());
+      await tester.pumpWidget(JuicyApp(bridge: fake));
+      await tester.pumpAndSettle();
+
+      expect(tester.takeException(), isNull);
+      expect(find.byKey(const Key('deck-1-play')), findsOneWidget);
+      expect(find.byKey(const Key('deck-2-play')), findsOneWidget);
+      expect(find.byKey(const Key('stem-1-air-vocal')), findsOneWidget);
+      expect(find.byKey(const Key('stem-2-air-vocal')), findsOneWidget);
+
+      // Todas las zonas deben quedar dentro del viewport lógico.
+      for (final key in const <String>[
+        'stem-rack-1',
+        'stem-rack-2',
+        'mixer-section',
+        'library-panel',
+        'library-table',
+      ]) {
+        final finder = find.byKey(Key(key));
+        expect(finder, findsOneWidget, reason: '$key no está en el árbol');
+        final rect = tester.getRect(finder);
+        expect(
+          rect.top,
+          greaterThanOrEqualTo(0.0),
+          reason: '$key empieza fuera del viewport: $rect',
+        );
+        expect(
+          rect.bottom,
+          lessThanOrEqualTo(logical.height + 0.5),
+          reason: '$key termina fuera del viewport: $rect (alto $logical)',
+        );
+      }
+
+      // El mezclador no debe quedar cortado por la franja de biblioteca.
+      final mixer = tester.getRect(find.byKey(const Key('mixer-section')));
+      final library = tester.getRect(find.byKey(const Key('library-panel')));
+      expect(
+        mixer.bottom,
+        lessThanOrEqualTo(library.top + 0.5),
+        reason: 'mixer ($mixer) solapa la biblioteca ($library)',
+      );
+    },
+  );
 }
 
 /// Doble que reproduce el BridgeException del daemon sin OAuth.
@@ -550,6 +830,23 @@ class _UnsupportedHotcueBridge extends FakeBridge {
     if (method == 'hotcue') {
       calls.add((method: method, params: params));
       throw Exception('metodo no disponible en el daemon');
+    }
+    return super.send(method, params);
+  }
+}
+
+/// Doble que simula un daemon sin `db_query` para probar la degradación local.
+class _FailingDbQueryBridge extends FakeBridge {
+  _FailingDbQueryBridge() : super(state: snapshot());
+
+  @override
+  Future<Map<String, dynamic>> send(
+    String method, [
+    Map<String, dynamic>? params,
+  ]) async {
+    if (method == 'db_query') {
+      calls.add((method: method, params: params));
+      throw Exception('db_query no disponible en el daemon');
     }
     return super.send(method, params);
   }

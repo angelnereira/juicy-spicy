@@ -27,14 +27,17 @@ type Tool struct {
 	Description string         `json:"description"`
 	InputSchema map[string]any `json:"inputSchema"`
 
-	method string
+	method    string
+	composite string
 }
 
 // Method devuelve el método del daemon al que reenvía la herramienta.
 func (t Tool) Method() string { return t.method }
 
 // Tools devuelve el catálogo completo. Los nombres juicy.* son los mismos
-// que expone el MCP de Rust, ampliados con hotcue/loop/effect/analysis/record.
+// que expone el MCP de Rust, ampliados con hotcue/loop/effect/analysis/record
+// y, en M4, con la capa de datos relacional (`juicy.db.*`), los stems
+// (`juicy.stems.*`) y `juicy.project.save`.
 func Tools() []Tool {
 	deck := map[string]any{"type": "integer", "minimum": 1, "maximum": 2, "description": "Deck 1 o 2"}
 	bpm := map[string]any{"type": "number", "minimum": 60, "maximum": 200}
@@ -42,6 +45,8 @@ func Tools() []Tool {
 	unit := map[string]any{"type": "number", "minimum": 0, "maximum": 1}
 	slot := map[string]any{"type": "integer", "minimum": 1, "description": "Número de slot/punto (según el daemon)"}
 	value := map[string]any{"description": "Valor dependiente del método"}
+	filters := map[string]any{"type": "object", "description": "Filtros de búsqueda (según el daemon)"}
+	changes := map[string]any{"type": "object", "description": "Campos de la pista a actualizar"}
 
 	return []Tool{
 		{
@@ -167,6 +172,67 @@ func Tools() []Tool {
 			InputSchema: object(map[string]any{"path": path}, "path"),
 		},
 		{
+			// Sin método propio: compone project_open + settings_set (ver saveProject).
+			Name: "juicy.project.save", composite: "project_save",
+			Description: "Guarda el proyecto abierto y recuerda su ruta en last_project (compone project_open y settings_set)",
+			InputSchema: object(map[string]any{"path": path}, "path"),
+		},
+		{
+			Name: "juicy.db.import_folder", method: "db_import_folder",
+			Description: "Importa una carpeta de audio a la base de datos relacional",
+			InputSchema: object(map[string]any{"path": path}, "path"),
+		},
+		{
+			Name: "juicy.db.query", method: "db_query",
+			Description: "Consulta pistas de la base de datos aplicando filtros",
+			InputSchema: object(map[string]any{"filters": filters}, "filters"),
+		},
+		{
+			Name: "juicy.db.playlist.create", method: "db_playlist_create",
+			Description: "Crea una playlist en la base de datos",
+			InputSchema: object(map[string]any{
+				"name": map[string]any{"type": "string", "description": "Nombre de la playlist"},
+			}, "name"),
+		},
+		{
+			Name: "juicy.db.playlist.add", method: "db_playlist_add",
+			Description: "Añade una pista existente a una playlist de la base de datos",
+			InputSchema: object(map[string]any{
+				"playlist":   map[string]any{"type": "string", "description": "Nombre o id de la playlist"},
+				"track_path": path,
+			}, "playlist", "track_path"),
+		},
+		{
+			Name: "juicy.db.track.update", method: "db_track_update",
+			Description: "Actualiza los campos de una pista de la base de datos",
+			InputSchema: object(map[string]any{"path": path, "changes": changes}, "path", "changes"),
+		},
+		{
+			Name: "juicy.db.folders", method: "db_list_folders",
+			Description: "Lista las carpetas importadas en la base de datos",
+			InputSchema: object(nil),
+		},
+		{
+			Name: "juicy.db.stats", method: "db_stats",
+			Description: "Devuelve estadísticas de la base de datos (pistas, carpetas, playlists)",
+			InputSchema: object(nil),
+		},
+		{
+			Name: "juicy.stems.set", method: "stem_set",
+			Description: "Configura un stem del deck (ganancia y activado/desactivado)",
+			InputSchema: object(map[string]any{
+				"deck": deck,
+				"stem": map[string]any{"type": "string", "description": "Stem a configurar (según el daemon)"},
+				"gain": map[string]any{"type": "number", "minimum": 0, "maximum": 2, "description": "Ganancia del stem (0..=2)"},
+				"on":   map[string]any{"type": "boolean", "description": "Activa o desactiva el stem"},
+			}, "deck", "stem", "gain", "on"),
+		},
+		{
+			Name: "juicy.stems.get", method: "stems_get",
+			Description: "Lee el estado de los stems del deck indicado",
+			InputSchema: object(map[string]any{"deck": deck}, "deck"),
+		},
+		{
 			Name: "juicy.youtube.import", method: "youtube_import",
 			Description: "Importa metadatos de una playlist de YouTube Music (sin audio)",
 			InputSchema: object(map[string]any{"url": map[string]any{"type": "string"}}, "url"),
@@ -230,6 +296,11 @@ func (s *Server) CallTool(ctx context.Context, name string, args map[string]any)
 	if args == nil {
 		args = map[string]any{}
 	}
+	// juicy.project.save no tiene método propio: compone dos métodos ya
+	// existentes del daemon (project_open y settings_set).
+	if tool.composite == "project_save" {
+		return s.saveProject(ctx, args)
+	}
 	// Las herramientas sin método se resuelven en local (juicy.ai.complete),
 	// igual que en el MCP de Rust.
 	if tool.method == "" {
@@ -244,7 +315,75 @@ func (s *Server) CallTool(ctx context.Context, name string, args map[string]any)
 		})
 		return encoded, err
 	}
-	return s.bridge.Call(ctx, tool.method, args)
+	return s.forward(ctx, tool, args)
+}
+
+// forward adapta los argumentos públicos de las tools M4 al contrato del
+// daemon (métodos snake_case documentados en docs/DATA-MODEL.md y
+// docs/M4-verificacion.md) y reenvía la petición por el protocolo habitual.
+func (s *Server) forward(ctx context.Context, tool *Tool, args map[string]any) (json.RawMessage, error) {
+	params := clone(args)
+	switch tool.Name {
+	case "juicy.db.playlist.add":
+		// La tool expone `track_path`; el daemon acepta `path`/`track`.
+		if track, ok := params["track_path"]; ok {
+			params["path"] = track
+			params["track"] = track
+		}
+	case "juicy.db.track.update":
+		// La tool agrupa los cambios en `changes`; el daemon espera los campos
+		// en plano junto a la ruta (`path`, `key`, `bpm`, ...).
+		if changes, ok := params["changes"].(map[string]any); ok {
+			delete(params, "changes")
+			for key, value := range changes {
+				params[key] = value
+			}
+		}
+	case "juicy.stems.set", "juicy.stems.get":
+		// La tool se dirige a un deck; el daemon identifica los stems por pista.
+		// Si el deck tiene una pista cargada, se añade su `path` como alias.
+		if deck, ok := asInt(params["deck"]); ok {
+			if trackPath := s.bridge.DeckTrackPath(ctx, deck); trackPath != "" {
+				params["path"] = trackPath
+			}
+		}
+	}
+	return s.bridge.Call(ctx, tool.method, params)
+}
+
+func clone(args map[string]any) map[string]any {
+	out := make(map[string]any, len(args)+2)
+	for key, value := range args {
+		out[key] = value
+	}
+	return out
+}
+
+// saveProject implementa juicy.project.save sin método nuevo en el daemon:
+// abre el proyecto con project_open y persiste su ruta con settings_set.
+// Cualquier fallo se propaga como error para que tools/call devuelva
+// isError: true.
+func (s *Server) saveProject(ctx context.Context, args map[string]any) (json.RawMessage, error) {
+	projectPath, _ := args["path"].(string)
+	projectPath = strings.TrimSpace(projectPath)
+	if projectPath == "" {
+		return nil, fmt.Errorf("path requerido")
+	}
+	opened, err := s.bridge.Call(ctx, "project_open", map[string]any{"path": projectPath})
+	if err != nil {
+		return nil, fmt.Errorf("project_open: %w", err)
+	}
+	saved, err := s.bridge.Call(ctx, "settings_set", map[string]any{
+		"key": "last_project", "value": projectPath,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("settings_set(last_project): %w", err)
+	}
+	return json.Marshal(map[string]any{
+		"project_open": opened,
+		"last_project": projectPath,
+		"settings_set": saved,
+	})
 }
 
 func validate(tool *Tool, args map[string]any) error {
@@ -265,11 +404,29 @@ func validate(tool *Tool, args map[string]any) error {
 			return fmt.Errorf("bpm debe estar entre 60 y 200")
 		}
 	}
-	for _, field := range []string{"path", "url"} {
+	for _, field := range []string{"path", "url", "playlist", "track_path", "name", "stem"} {
 		if raw, ok := args[field]; ok {
 			text, isString := raw.(string)
 			if !isString || strings.TrimSpace(text) == "" {
 				return fmt.Errorf("%s no puede estar vacío", field)
+			}
+		}
+	}
+	if raw, ok := args["gain"]; ok {
+		gain, ok := asFloat(raw)
+		if !ok || gain < 0 || gain > 2 {
+			return fmt.Errorf("gain debe estar entre 0 y 2")
+		}
+	}
+	if raw, ok := args["on"]; ok {
+		if _, ok := raw.(bool); !ok {
+			return fmt.Errorf("on debe ser booleano")
+		}
+	}
+	for _, field := range []string{"filters", "changes"} {
+		if raw, ok := args[field]; ok {
+			if _, ok := raw.(map[string]any); !ok {
+				return fmt.Errorf("%s debe ser un objeto", field)
 			}
 		}
 	}

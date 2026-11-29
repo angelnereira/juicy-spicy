@@ -6,6 +6,7 @@
 //	éxito:    {"id":"1","ok":true,"result":<valor>}
 //	error:    {"id":"1","ok":false,"error":"..."}
 //	push:     {"event":"state_changed","state":<snapshot>}
+//	push:     {"event":"db_changed", ...}
 //
 // Cada llamada abre su propia conexión con un timeout corto, igual que el
 // servidor MCP de Rust. El push se lee en una conexión distinta y permanente
@@ -112,6 +113,32 @@ func (c *Client) Call(ctx context.Context, method string, params any) (json.RawM
 	return decoded.Result, nil
 }
 
+// DeckTrackPath consulta el snapshot y devuelve la ruta de la pista cargada
+// en un deck. Es best-effort: cualquier fallo devuelve "". Permite que las
+// tools públicas denominadas por deck (stems) lleguen al daemon, que identifica
+// los stems por pista (`path`/`track_id`).
+func (c *Client) DeckTrackPath(ctx context.Context, deck int) string {
+	raw, err := c.Call(ctx, "status", nil)
+	if err != nil {
+		return ""
+	}
+	var snapshot struct {
+		Decks []struct {
+			ID    int    `json:"id"`
+			Track string `json:"track"`
+		} `json:"decks"`
+	}
+	if json.Unmarshal(raw, &snapshot) != nil {
+		return ""
+	}
+	for _, item := range snapshot.Decks {
+		if item.ID == deck {
+			return item.Track
+		}
+	}
+	return ""
+}
+
 func (c *Client) dial(ctx context.Context) (net.Conn, error) {
 	dialer := net.Dialer{Timeout: c.timeout}
 	conn, err := dialer.DialContext(ctx, "tcp", c.addr)
@@ -121,10 +148,11 @@ func (c *Client) dial(ctx context.Context) (net.Conn, error) {
 	return conn, nil
 }
 
-// ListenPushes mantiene una conexión abierta y entrega los eventos
-// `state_changed` del daemon como el snapshot ya serializado. Devuelve el
-// error de transporte al cerrarse; el llamador puede reconectar.
-func (c *Client) ListenPushes(ctx context.Context, onState func(state json.RawMessage)) error {
+// ListenEvents mantiene una conexión abierta y entrega los pushes del daemon.
+// Se aceptan tanto `state_changed` como `db_changed`; raw es el objeto JSON
+// completo del evento, listo para reenviarlo al WebSocket sin reconstruirlo.
+// Devuelve el error de transporte al cerrarse; el llamador puede reconectar.
+func (c *Client) ListenEvents(ctx context.Context, onEvent func(name string, raw json.RawMessage)) error {
 	conn, err := c.dial(ctx)
 	if err != nil {
 		return err
@@ -146,12 +174,14 @@ func (c *Client) ListenPushes(ctx context.Context, onState func(state json.RawMe
 	for {
 		line, err := reader.ReadBytes('\n')
 		if len(line) > 0 {
-			var event struct {
-				Event string          `json:"event"`
-				State json.RawMessage `json:"state"`
+			var envelope struct {
+				Event string `json:"event"`
 			}
-			if json.Unmarshal(line, &event) == nil && event.Event == "state_changed" && len(event.State) > 0 {
-				onState(event.State)
+			if json.Unmarshal(line, &envelope) == nil {
+				switch envelope.Event {
+				case "state_changed", "db_changed":
+					onEvent(envelope.Event, json.RawMessage(line))
+				}
 			}
 		}
 		if err != nil {
@@ -161,4 +191,20 @@ func (c *Client) ListenPushes(ctx context.Context, onState func(state json.RawMe
 			return fmt.Errorf("push de juicy-bridge no disponible en %s: %w", c.addr, err)
 		}
 	}
+}
+
+// ListenPushes conserva la interfaz original: entrega solo el campo `state`
+// de los eventos `state_changed`. Es un envoltorio de ListenEvents.
+func (c *Client) ListenPushes(ctx context.Context, onState func(state json.RawMessage)) error {
+	return c.ListenEvents(ctx, func(name string, raw json.RawMessage) {
+		if name != "state_changed" {
+			return
+		}
+		var event struct {
+			State json.RawMessage `json:"state"`
+		}
+		if json.Unmarshal(raw, &event) == nil && len(event.State) > 0 {
+			onState(event.State)
+		}
+	})
 }

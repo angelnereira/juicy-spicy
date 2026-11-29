@@ -1,6 +1,9 @@
+import 'dart:async';
 import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
+
+import '../../services/bridge.dart';
 
 /// Ids de los dos decks de la mesa. El snapshot del daemon puede traer más;
 /// la UI renderiza todos los que vengan y garantiza estos dos como mínimo.
@@ -18,6 +21,12 @@ class LibraryTrack {
     required this.bpm,
     this.album = '',
     this.duration = '--:--',
+    this.year,
+    this.key,
+    this.dateAdded = '',
+    this.releaseDate = '',
+    this.rating = 0,
+    this.path,
   });
 
   final String title;
@@ -27,6 +36,82 @@ class LibraryTrack {
   /// Metadatos opcionales para la tabla estilo Mixxx.
   final String album;
   final String duration;
+  final int? year;
+  final String? key;
+  final String dateAdded;
+  final String releaseDate;
+  final int rating;
+
+  /// Ruta local que envía `library_load` / `db_track_update`.
+  final String? path;
+
+  /// `db_query` publica `duration_secs`; la tabla muestra `m:ss`.
+  static String formatSeconds(Object? value) {
+    final seconds = switch (value) {
+      num number => number.toDouble(),
+      String text => double.tryParse(text),
+      _ => null,
+    };
+    if (seconds == null) return '--:--';
+    final total = seconds.round();
+    return '${total ~/ 60}:${(total % 60).toString().padLeft(2, '0')}';
+  }
+
+  /// Convierte una fila de `db_query` (o de `library_scan`) sin asumir tipos.
+  static LibraryTrack? fromJson(Object? value) {
+    if (value is! Map) return null;
+    final map = Map<String, dynamic>.from(value);
+    final title = (map['title'] ?? map['name'] ?? 'Pista sin título')
+        .toString();
+    final artist = (map['artist'] ?? map['album_artist'] ?? 'Desconocido')
+        .toString();
+    final rawBpm = map['bpm'] ?? map['estimated_bpm'] ?? 0;
+    final bpm = switch (rawBpm) {
+      num number => number.toDouble(),
+      String text => double.tryParse(text) ?? 0.0,
+      _ => 0.0,
+    };
+    final rawYear = map['year'];
+    final year = switch (rawYear) {
+      num number => number.toInt(),
+      String text => int.tryParse(text),
+      _ => null,
+    };
+    final rawRating = map['rating'];
+    final rating = switch (rawRating) {
+      num number => number.round(),
+      String text => int.tryParse(text) ?? 0,
+      _ => 0,
+    };
+    return LibraryTrack(
+      title: title,
+      artist: artist,
+      bpm: bpm,
+      album: (map['album'] ?? '').toString(),
+      duration:
+          (map['duration'] ??
+                  map['time'] ??
+                  formatSeconds(map['duration_secs']))
+              .toString(),
+      year: year,
+      key: map['key']?.toString(),
+      dateAdded: (map['date_added'] ?? '').toString(),
+      releaseDate: (map['release_date'] ?? map['release'] ?? '').toString(),
+      rating: rating,
+      path: map['path']?.toString(),
+    );
+  }
+}
+
+/// Columna de la tabla de biblioteca. `id` es la clave de ordenación y la
+/// etiqueta semántica `library-col-<id>`.
+@immutable
+class LibraryColumn {
+  const LibraryColumn(this.id, this.label, this.flex);
+
+  final String id;
+  final String label;
+  final int flex;
 }
 
 /// Forma de onda determinista. El color y el contraste vienen del
@@ -134,11 +219,15 @@ class JogWheel extends StatelessWidget {
     required this.id,
     required this.playing,
     required this.onTap,
+    this.dimension = 96,
   });
 
   final int id;
   final bool playing;
   final VoidCallback onTap;
+
+  /// En la mesa compacta de PC el jog baja a 56-60 lógicos.
+  final double dimension;
 
   @override
   Widget build(BuildContext context) {
@@ -152,7 +241,7 @@ class JogWheel extends StatelessWidget {
         child: KeyedSubtree(
           key: Key('deck-$id-jog'),
           child: SizedBox.square(
-            dimension: 96,
+            dimension: dimension,
             child: CustomPaint(
               painter: _JogPainter(colors: colors, playing: playing),
             ),
@@ -264,7 +353,12 @@ class _VuPainter extends CustomPainter {
           ? colors.surfaceContainerHighest
           : (index >= segments - 3 ? colors.tertiary : colors.primary);
       canvas.drawRect(
-        Rect.fromLTWH(index * step + 1, 0, math.max(1.0, step - 2), size.height),
+        Rect.fromLTWH(
+          index * step + 1,
+          0,
+          math.max(1.0, step - 2),
+          size.height,
+        ),
         Paint()..color = color,
       );
     }
@@ -294,6 +388,7 @@ class DeckPanel extends StatelessWidget {
     this.onReloop,
     this.onRatePercent,
     this.waveformHeight = 80,
+    this.compact = false,
   });
 
   final int id;
@@ -312,6 +407,9 @@ class DeckPanel extends StatelessWidget {
   final VoidCallback? onReloop;
   final ValueChanged<double>? onRatePercent;
   final double waveformHeight;
+
+  /// Versión condensada para la mesa de PC (todo cabe sin scroll externo).
+  final bool compact;
 
   /// 128 BPM es el centro de la escala de rate (-8 / +8 %).
   static const double referenceBpm = 128.0;
@@ -364,38 +462,270 @@ class DeckPanel extends StatelessWidget {
           ),
         ),
         const SizedBox(height: 4),
-          Wrap(
-            spacing: 4,
-            runSpacing: 4,
-            children: [
-              for (final beats in kLoopBeats)
-                Semantics(
-                  label: 'loop-$id-$beats',
-                  button: true,
-                  child: OutlinedButton(
-                    key: Key('loop-$id-$beats'),
-                    onPressed: () => onLoop?.call(beats),
-                    child: Text('$beats'),
-                  ),
-                ),
+        Wrap(
+          spacing: 4,
+          runSpacing: 4,
+          children: [
+            for (final beats in kLoopBeats)
               Semantics(
-                label: 'reloop-$id',
+                label: 'loop-$id-$beats',
                 button: true,
-                child: OutlinedButton.icon(
-                  key: Key('reloop-$id'),
-                  onPressed: onReloop,
-                  icon: const Icon(Icons.replay),
-                  label: const Text('RELOOP'),
+                child: OutlinedButton(
+                  key: Key('loop-$id-$beats'),
+                  onPressed: () => onLoop?.call(beats),
+                  child: Text('$beats'),
                 ),
               ),
-            ],
-          ),
-        ],
-      );
+            Semantics(
+              label: 'reloop-$id',
+              button: true,
+              child: OutlinedButton.icon(
+                key: Key('reloop-$id'),
+                onPressed: onReloop,
+                icon: const Icon(Icons.replay),
+                label: const Text('RELOOP'),
+              ),
+            ),
+          ],
+        ),
+      ],
+    );
   }
 
   @override
-  Widget build(BuildContext context) {
+  Widget build(BuildContext context) =>
+      compact ? _buildCompact(context) : _buildFull(context);
+
+  /// Versión compacta: waveform corto, jog pequeño, transporte y bancos en
+  /// una sola fila. Conserva todas las etiquetas semánticas críticas.
+  Widget _buildCompact(BuildContext context) {
+    final theme = Theme.of(context);
+    final colors = theme.colorScheme;
+    final buttonStyle = OutlinedButton.styleFrom(
+      padding: EdgeInsets.zero,
+      minimumSize: const Size(28, 24),
+      tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+    );
+
+    return Card(
+      clipBehavior: Clip.antiAlias,
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Row(
+              children: [
+                Icon(Icons.album_outlined, size: 16, color: colors.primary),
+                const SizedBox(width: 4),
+                Text('Deck $id', style: theme.textTheme.titleSmall),
+                const Spacer(),
+                Semantics(
+                  label: 'deck-$id-time',
+                  container: true,
+                  child: Text(
+                    '0:00',
+                    key: Key('deck-$id-time'),
+                    style: theme.textTheme.labelSmall,
+                  ),
+                ),
+                if (playing)
+                  Icon(Icons.play_circle_fill, size: 16, color: colors.primary),
+              ],
+            ),
+            Text(
+              trackLabel,
+              key: Key('track-$id'),
+              style: theme.textTheme.labelSmall,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+            ),
+            Waveform(
+              id: id,
+              label: trackLabel,
+              progress: playing ? 0.42 : 0.0,
+              height: waveformHeight,
+            ),
+            Row(
+              crossAxisAlignment: CrossAxisAlignment.center,
+              children: [
+                JogWheel(
+                  id: id,
+                  playing: playing,
+                  onTap: onPlay,
+                  dimension: 56,
+                ),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Row(
+                        children: [
+                          Expanded(
+                            child: VuMeter(
+                              id: id,
+                              level: playing
+                                  ? (bpm / 200).clamp(0.2, 1.0)
+                                  : 0.0,
+                            ),
+                          ),
+                          const SizedBox(width: 4),
+                          KeyedSubtree(
+                            key: Key('bpm-$id'),
+                            child: Semantics(
+                              label: 'deck-$id-bpm',
+                              container: true,
+                              child: ExcludeSemantics(
+                                child: Text(
+                                  '${bpm.round()} BPM',
+                                  key: Key('deck-$id-bpm'),
+                                  style: theme.textTheme.labelMedium,
+                                ),
+                              ),
+                            ),
+                          ),
+                        ],
+                      ),
+                      Semantics(
+                        label: 'deck-$id-rate',
+                        container: true,
+                        child: SizedBox(
+                          height: 26,
+                          child: Slider(
+                            key: Key('bpm-slider-$id'),
+                            value: bpm.clamp(60.0, 200.0),
+                            min: 60,
+                            max: 200,
+                            onChanged: onRateChanged,
+                            onChangeEnd: onRateChangeEnd,
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ],
+            ),
+            Row(
+              children: [
+                KeyedSubtree(
+                  key: Key('play-$id'),
+                  child: Semantics(
+                    label: 'deck-$id-play',
+                    button: true,
+                    child: FilledButton.icon(
+                      key: Key('deck-$id-play'),
+                      onPressed: onPlay,
+                      icon: Icon(
+                        playing ? Icons.pause : Icons.play_arrow,
+                        size: 16,
+                      ),
+                      label: Text(
+                        playing ? 'PAUSE' : 'PLAY',
+                        style: theme.textTheme.labelSmall,
+                      ),
+                    ),
+                  ),
+                ),
+                const SizedBox(width: 4),
+                Semantics(
+                  label: 'deck-$id-cue',
+                  button: true,
+                  child: OutlinedButton.icon(
+                    key: Key('deck-$id-cue'),
+                    onPressed: onCue,
+                    icon: const Icon(Icons.flash_on, size: 14),
+                    label: Text('CUE', style: theme.textTheme.labelSmall),
+                    style: buttonStyle,
+                  ),
+                ),
+                const SizedBox(width: 4),
+                Semantics(
+                  label: 'deck-$id-sync',
+                  button: true,
+                  child: OutlinedButton.icon(
+                    key: Key('deck-$id-sync'),
+                    onPressed: onSync,
+                    icon: const Icon(Icons.sync, size: 14),
+                    label: Text('SYNC', style: theme.textTheme.labelSmall),
+                    style: buttonStyle,
+                  ),
+                ),
+              ],
+            ),
+            SingleChildScrollView(
+              scrollDirection: Axis.horizontal,
+              child: Row(
+                children: [
+                  Semantics(
+                    label: 'loop-$id',
+                    container: true,
+                    child: ExcludeSemantics(
+                      child: Text('LOOPS', style: theme.textTheme.labelSmall),
+                    ),
+                  ),
+                  const SizedBox(width: 4),
+                  for (var n = 1; n <= 8; n++)
+                    Semantics(
+                      label: 'hotcue-$id-$n',
+                      button: true,
+                      child: SizedBox(
+                        width: 26,
+                        height: 24,
+                        child: OutlinedButton(
+                          key: Key('hotcue-$id-$n'),
+                          onPressed: () => onHotcue?.call(n),
+                          style: buttonStyle,
+                          child: Text('$n', style: theme.textTheme.labelSmall),
+                        ),
+                      ),
+                    ),
+                  const SizedBox(width: 4),
+                  for (final beats in kLoopBeats)
+                    Semantics(
+                      label: 'loop-$id-$beats',
+                      button: true,
+                      child: SizedBox(
+                        width: 26,
+                        height: 24,
+                        child: OutlinedButton(
+                          key: Key('loop-$id-$beats'),
+                          onPressed: () => onLoop?.call(beats),
+                          style: buttonStyle,
+                          child: Text(
+                            '$beats',
+                            style: theme.textTheme.labelSmall,
+                          ),
+                        ),
+                      ),
+                    ),
+                  Semantics(
+                    label: 'reloop-$id',
+                    button: true,
+                    child: SizedBox(
+                      width: 26,
+                      height: 24,
+                      child: OutlinedButton(
+                        key: Key('reloop-$id'),
+                        onPressed: onReloop,
+                        style: buttonStyle,
+                        child: const Icon(Icons.replay, size: 12),
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _buildFull(BuildContext context) {
     final theme = Theme.of(context);
 
     return Card(
@@ -418,7 +748,10 @@ class DeckPanel extends StatelessWidget {
                   child: Text('0:00', key: Key('deck-$id-time')),
                 ),
                 if (playing)
-                  Icon(Icons.play_circle_fill, color: theme.colorScheme.primary),
+                  Icon(
+                    Icons.play_circle_fill,
+                    color: theme.colorScheme.primary,
+                  ),
               ],
             ),
             const SizedBox(height: 8),
@@ -448,9 +781,7 @@ class DeckPanel extends StatelessWidget {
                     children: [
                       VuMeter(
                         id: id,
-                        level: playing
-                            ? (bpm / 200).clamp(0.2, 1.0)
-                            : 0.0,
+                        level: playing ? (bpm / 200).clamp(0.2, 1.0) : 0.0,
                       ),
                       const SizedBox(height: 8),
                       KeyedSubtree(
@@ -496,9 +827,8 @@ class DeckPanel extends StatelessWidget {
                           min: -8,
                           max: 8,
                           divisions: 16,
-                          onChanged: (value) => onRateChanged(
-                            referenceBpm * (1 + value / 100),
-                          ),
+                          onChanged: (value) =>
+                              onRateChanged(referenceBpm * (1 + value / 100)),
                           onChangeEnd: (value) => onRatePercent?.call(value),
                         ),
                       ),
@@ -576,6 +906,7 @@ class MixerSection extends StatefulWidget {
     this.onGain,
     this.onOutput,
     this.onFxSelect,
+    this.compact = false,
   });
 
   final List<int> decks;
@@ -587,6 +918,9 @@ class MixerSection extends StatefulWidget {
   final void Function(int deck, double value)? onGain;
   final void Function(String output, bool on)? onOutput;
   final void Function(int deck, int unit)? onFxSelect;
+
+  /// Mesa de PC: EQ, faders y crossfader en una sola fila compacta.
+  final bool compact;
 
   @override
   State<MixerSection> createState() => _MixerSectionState();
@@ -621,8 +955,7 @@ class _MixerSectionState extends State<MixerSection> {
             child: Slider(
               key: Key('deck-$deck-gain'),
               value: _gains[deck] ?? 0.5,
-              onChanged: (value) =>
-                  setState(() => _gains[deck] = value),
+              onChanged: (value) => setState(() => _gains[deck] = value),
               onChangeEnd: (value) => widget.onGain?.call(deck, value),
             ),
           ),
@@ -638,11 +971,8 @@ class _MixerSectionState extends State<MixerSection> {
                     setState(() => _eq['$deck-$band'] = value),
                 // La clave semántica conserva `hi`; el protocolo Rust espera
                 // `high` (EqBand::parse acepta low|mid|high).
-                onChangeEnd: (value) => widget.onEq(
-                  deck,
-                  band == 'hi' ? 'high' : band,
-                  value,
-                ),
+                onChangeEnd: (value) =>
+                    widget.onEq(deck, band == 'hi' ? 'high' : band, value),
               ),
             ),
           Semantics(
@@ -651,8 +981,7 @@ class _MixerSectionState extends State<MixerSection> {
             child: Slider(
               key: Key('deck-$deck-fader'),
               value: _channels[deck] ?? 0.8,
-              onChanged: (value) =>
-                  setState(() => _channels[deck] = value),
+              onChanged: (value) => setState(() => _channels[deck] = value),
               onChangeEnd: (value) => widget.onChannel(deck, value),
             ),
           ),
@@ -714,8 +1043,8 @@ class _MixerSectionState extends State<MixerSection> {
               key: Key('fx-select-$deck'),
               onPressed: () {
                 final current = _fxSelection[deck] ?? 1;
-                final next = _fxUnits[
-                    (_fxUnits.indexOf(current) + 1) % _fxUnits.length];
+                final next =
+                    _fxUnits[(_fxUnits.indexOf(current) + 1) % _fxUnits.length];
                 setState(() => _fxSelection[deck] = next);
                 widget.onFxSelect?.call(deck, next);
               },
@@ -727,7 +1056,131 @@ class _MixerSectionState extends State<MixerSection> {
   }
 
   @override
-  Widget build(BuildContext context) {
+  Widget build(BuildContext context) =>
+      widget.compact ? _buildCompact(context) : _buildFull(context);
+
+  /// Una fila con los canales y el crossfader; conserva `crossfader` y las
+  /// etiquetas `deck-N-eq-<band>` / `deck-N-fader`.
+  Widget _buildCompact(BuildContext context) {
+    final theme = Theme.of(context);
+    final sliderData = SliderTheme.of(context)
+        .copyWith(overlayShape: SliderComponentShape.noOverlay, trackHeight: 2);
+
+    Widget compactSlider({
+      required Key key,
+      required String label,
+      required double value,
+      required ValueChanged<double> onChanged,
+      required ValueChanged<double> onChangeEnd,
+    }) {
+      return Semantics(
+        label: label,
+        container: true,
+        child: SizedBox(
+          height: 20,
+          child: SliderTheme(
+            data: sliderData,
+            child: Slider(
+              key: key,
+              value: value,
+              onChanged: onChanged,
+              onChangeEnd: onChangeEnd,
+            ),
+          ),
+        ),
+      );
+    }
+
+    return Semantics(
+      label: 'mixer-section',
+      container: true,
+      child: Card(
+        key: const Key('mixer-section'),
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Row(
+                children: [
+                  Text('MIXER', style: theme.textTheme.labelSmall),
+                  const Spacer(),
+                  Text('EQ · FADER · CROSS', style: theme.textTheme.labelSmall),
+                ],
+              ),
+              Row(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  for (final deck in widget.decks) ...[
+                    if (deck != widget.decks.first) const SizedBox(width: 6),
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.stretch,
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Text('CH $deck', style: theme.textTheme.labelSmall),
+                          Row(
+                            children: [
+                              for (final band in _bands)
+                                Expanded(
+                                  child: compactSlider(
+                                    key: Key('deck-$deck-eq-$band'),
+                                    label: 'deck-$deck-eq-$band',
+                                    value: _eqValue(deck, band),
+                                    onChanged: (value) => setState(
+                                      () => _eq['$deck-$band'] = value,
+                                    ),
+                                    onChangeEnd: (value) => widget.onEq(
+                                      deck,
+                                      band == 'hi' ? 'high' : band,
+                                      value,
+                                    ),
+                                  ),
+                                ),
+                            ],
+                          ),
+                          compactSlider(
+                            key: Key('deck-$deck-fader'),
+                            label: 'deck-$deck-fader',
+                            value: _channels[deck] ?? 0.8,
+                            onChanged: (value) =>
+                                setState(() => _channels[deck] = value),
+                            onChangeEnd: (value) =>
+                                widget.onChannel(deck, value),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ],
+                  const SizedBox(width: 6),
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Text('CROSS', style: theme.textTheme.labelSmall),
+                        compactSlider(
+                          key: const Key('crossfader'),
+                          label: 'crossfader',
+                          value: _crossfader,
+                          onChanged: (value) =>
+                              setState(() => _crossfader = value),
+                          onChangeEnd: widget.onCrossfader,
+                        ),
+                      ],
+                    ),
+                  ),
+                ],
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildFull(BuildContext context) {
     final theme = Theme.of(context);
 
     return Semantics(
@@ -759,8 +1212,7 @@ class _MixerSectionState extends State<MixerSection> {
                 child: Slider(
                   key: const Key('crossfader'),
                   value: _crossfader,
-                  onChanged: (value) =>
-                      setState(() => _crossfader = value),
+                  onChanged: (value) => setState(() => _crossfader = value),
                   onChangeEnd: widget.onCrossfader,
                 ),
               ),
@@ -776,8 +1228,9 @@ class _MixerSectionState extends State<MixerSection> {
   }
 }
 
-/// Biblioteca inferior estilo Mixxx: barra de búsqueda, árbol lateral y
-/// tabla de pistas seleccionable con Título, Artista, Álbum, BPM y Duración.
+/// Biblioteca inferior estilo Mixxx: árbol de carpetas a la izquierda,
+/// búsqueda + tabla ordenable a la derecha. Consulta `db_query` cuando el
+/// bridge lo expone y degrada a la lista local con un aviso si falla.
 class LibraryPanel extends StatefulWidget {
   const LibraryPanel({
     super.key,
@@ -785,12 +1238,32 @@ class LibraryPanel extends StatefulWidget {
     this.title = 'Biblioteca',
     this.onSearchChanged,
     this.onTrackSelected,
+    this.bridge,
+    this.compact = false,
   });
 
   final List<LibraryTrack> tracks;
   final String title;
   final ValueChanged<String>? onSearchChanged;
   final ValueChanged<int>? onTrackSelected;
+  final BridgeLike? bridge;
+
+  /// Alturas reducidas para la franja inferior de la mesa de PC.
+  final bool compact;
+
+  /// Columnas de la tabla, en el orden de la referencia Mixxx LateNight.
+  static const List<LibraryColumn> columns = <LibraryColumn>[
+    LibraryColumn('title', 'Título', 5),
+    LibraryColumn('artist', 'Artista', 4),
+    LibraryColumn('year', 'Año', 2),
+    LibraryColumn('bpm', 'BPM', 2),
+    LibraryColumn('key', 'Key', 2),
+    LibraryColumn('duration', 'Tiempo/Duración', 3),
+    LibraryColumn('date_added', 'Fecha de adición', 3),
+    LibraryColumn('release_date', 'Fecha/Año de lanzamiento', 4),
+    LibraryColumn('album', 'Álbum', 4),
+    LibraryColumn('rating', 'Rating', 2),
+  ];
 
   static const List<String> treeItems = <String>[
     'Tracks',
@@ -807,38 +1280,328 @@ class LibraryPanel extends StatefulWidget {
     'Serato',
   ];
 
+  /// Valores iniciales de los campos de importación (editables en la UI).
+  static const String defaultImportPath =
+      '/home/angel-nereira/Github-local-angelnereira/juicy-spicy/assets/audio';
+  static const String defaultPlaylistSource =
+      'https://music.youtube.com/playlist?list=PLjuicy-spicy';
+
   @override
   State<LibraryPanel> createState() => _LibraryPanelState();
 }
 
 class _LibraryPanelState extends State<LibraryPanel> {
   final TextEditingController _search = TextEditingController();
+  final TextEditingController _folderPath = TextEditingController(
+    text: LibraryPanel.defaultImportPath,
+  );
+  final TextEditingController _playlistSource = TextEditingController(
+    text: LibraryPanel.defaultPlaylistSource,
+  );
+
   String? _selectedTree;
   int? _selectedRow;
+  String? _sortColumn;
+  bool _sortAscending = true;
+  String? _notice;
+  List<LibraryTrack>? _remoteTracks;
+  StreamSubscription<Map<String, dynamic>>? _dbSub;
+
+  @override
+  void initState() {
+    super.initState();
+    unawaited(_queryTracks());
+    // El agente IA puede escribir en la BD por MCP: la tabla se recarga sola.
+    final source = widget.bridge?.dbChanges;
+    if (source != null) {
+      _dbSub = source.listen((_) {
+        if (mounted) unawaited(_queryTracks());
+      });
+    }
+  }
 
   @override
   void dispose() {
+    _dbSub?.cancel();
     _search.dispose();
+    _folderPath.dispose();
+    _playlistSource.dispose();
     super.dispose();
+  }
+
+  /// Convierte el `result` de `db_query` en filas. Un resultado sin lista de
+  /// pistas no reemplaza la biblioteca local (daemon anterior a `db_query`).
+  List<LibraryTrack> _parseResult(Object? result) {
+    Object? raw = result;
+    if (result is Map) {
+      raw =
+          result['tracks'] ??
+          result['items'] ??
+          result['files'] ??
+          result['results'];
+    }
+    if (raw is! List) return const <LibraryTrack>[];
+    final tracks = <LibraryTrack>[];
+    for (final item in raw) {
+      final track = LibraryTrack.fromJson(item);
+      if (track != null) tracks.add(track);
+    }
+    return tracks;
+  }
+
+  Future<void> _queryTracks() async {
+    final bridge = widget.bridge;
+    if (bridge == null) return;
+    final filters = <String, dynamic>{'search': _search.text.trim()};
+    // `TrackFilters` de Rust usa `order_by` / `desc`, no `sort` / `ascending`.
+    final column = _sortColumn;
+    if (column != null) {
+      filters['order_by'] = _orderByFor(column);
+      filters['desc'] = !_sortAscending;
+    }
+    try {
+      final response = await bridge.send('db_query', <String, dynamic>{
+        'filters': filters,
+      });
+      if (!mounted) return;
+      final result = response['result'];
+      Object? raw = result;
+      if (result is Map) {
+        raw =
+            result['tracks'] ??
+            result['items'] ??
+            result['files'] ??
+            result['results'];
+      }
+      if (raw is List) {
+        setState(() {
+          _remoteTracks = _parseResult(result);
+          _notice = null;
+        });
+      }
+    } catch (_) {
+      if (!mounted) return;
+      setState(
+        () =>
+            _notice = 'db_query no disponible: se muestra la biblioteca local.',
+      );
+    }
+  }
+
+  Future<void> _runImport(
+    String method,
+    Map<String, dynamic> params,
+    String okMessage,
+  ) async {
+    final bridge = widget.bridge;
+    if (bridge == null) return;
+    try {
+      await bridge.send(method, params);
+      if (!mounted) return;
+      setState(() => _notice = okMessage);
+      unawaited(_queryTracks());
+    } catch (_) {
+      if (!mounted) return;
+      setState(
+        () => _notice =
+            '$method no disponible en el daemon (biblioteca local activa).',
+      );
+    }
+  }
+
+  Future<void> _importFolder() async {
+    final path = _folderPath.text.trim();
+    if (path.isEmpty) {
+      setState(() => _notice = 'Indica la ruta de la carpeta a importar.');
+      return;
+    }
+    await _runImport('db_import_folder', <String, dynamic>{
+      'path': path,
+    }, 'Carpeta importada: $path');
+  }
+
+  Future<void> _importPlaylist() async {
+    final source = _playlistSource.text.trim();
+    if (source.isEmpty) {
+      setState(() => _notice = 'Indica una URL o una ruta .mix.');
+      return;
+    }
+    final params = source.toLowerCase().endsWith('.mix')
+        ? <String, dynamic>{'path': source}
+        : <String, dynamic>{'url': source};
+    await _runImport('youtube_import', params, 'Playlist importada: $source');
+  }
+
+  Future<void> _loadTrack(LibraryTrack track, int deck) async {
+    final bridge = widget.bridge;
+    if (bridge == null) return;
+    final path = track.path ?? 'library://${track.title}';
+    try {
+      await bridge.send('library_load', <String, dynamic>{
+        'deck': deck,
+        'path': path,
+      });
+      if (!mounted) return;
+      setState(() => _notice = '«${track.title}» cargada en el deck $deck.');
+    } catch (_) {
+      if (!mounted) return;
+      setState(() => _notice = 'No se pudo cargar en el deck $deck.');
+    }
+  }
+
+  Future<void> _editTrack(LibraryTrack track) async {
+    final bridge = widget.bridge;
+    if (bridge == null) return;
+
+    final editValues = await showDialog<Map<String, String>>(
+      context: context,
+      builder: (dialogContext) => _MetadataDialog(track: track),
+    );
+    if (editValues == null || !mounted) return;
+
+    final changes = <String, dynamic>{
+      'title': editValues['title'] ?? track.title,
+      'artist': editValues['artist'] ?? track.artist,
+      'year': int.tryParse(editValues['year'] ?? '') ?? track.year ?? 0,
+      'bpm': double.tryParse(editValues['bpm'] ?? '') ?? track.bpm,
+      'key': editValues['key'] ?? track.key ?? '',
+    };
+    try {
+      await bridge.send('db_track_update', <String, dynamic>{
+        'path': track.path ?? 'library://${track.title}',
+        'changes': changes,
+      });
+      if (!mounted) return;
+      setState(
+        () => _notice = 'Metadatos actualizados: ${editValues['title']}',
+      );
+    } catch (_) {
+      if (!mounted) return;
+      setState(() => _notice = 'db_track_update no disponible en el daemon.');
+    }
+  }
+
+  void _sortBy(String column) {
+    setState(() {
+      if (_sortColumn == column) {
+        _sortAscending = !_sortAscending;
+      } else {
+        _sortColumn = column;
+        _sortAscending = true;
+      }
+    });
+    unawaited(_queryTracks());
   }
 
   List<LibraryTrack> get _visibleTracks {
     final query = _search.text.trim().toLowerCase();
-    if (query.isEmpty) return widget.tracks;
-    return widget.tracks
-        .where((track) =>
-            track.title.toLowerCase().contains(query) ||
-            track.artist.toLowerCase().contains(query) ||
-            track.album.toLowerCase().contains(query))
-        .toList(growable: false);
+    final source = _remoteTracks ?? widget.tracks;
+    final tracks = source
+        .where(
+          (track) =>
+              track.title.toLowerCase().contains(query) ||
+              track.artist.toLowerCase().contains(query) ||
+              track.album.toLowerCase().contains(query) ||
+              (track.key ?? '').toLowerCase().contains(query),
+        )
+        .toList();
+    final column = _sortColumn;
+    if (column == null) return tracks;
+    tracks.sort((a, b) {
+      final comparison = _compare(a, b, column);
+      return _sortAscending ? comparison : -comparison;
+    });
+    return tracks;
   }
+
+  /// Traduce la columna de la UI a los valores admitidos por `order_by`.
+  static String _orderByFor(String column) => switch (column) {
+    'title' => 'title',
+    'artist' => 'artist',
+    'album' => 'album',
+    'year' => 'year',
+    'bpm' => 'bpm',
+    'duration' => 'duration_secs',
+    'date_added' => 'date_added',
+    _ => 'id',
+  };
+
+  int _compare(LibraryTrack a, LibraryTrack b, String column) {
+    switch (column) {
+      case 'year':
+        return (a.year ?? 0).compareTo(b.year ?? 0);
+      case 'bpm':
+        return a.bpm.compareTo(b.bpm);
+      case 'rating':
+        return a.rating.compareTo(b.rating);
+      default:
+        return _cellOf(
+          a,
+          column,
+        ).toLowerCase().compareTo(_cellOf(b, column).toLowerCase());
+    }
+  }
+
+  String _cellOf(LibraryTrack track, String column) => switch (column) {
+    'title' => track.title,
+    'artist' => track.artist,
+    'year' => track.year?.toString() ?? '—',
+    'bpm' => track.bpm > 0 ? track.bpm.round().toString() : '—',
+    'key' => track.key ?? '—',
+    'duration' => track.duration,
+    'date_added' => track.dateAdded.isEmpty ? '—' : track.dateAdded,
+    'release_date' => track.releaseDate.isEmpty ? '—' : track.releaseDate,
+    'album' => track.album,
+    'rating' => track.rating > 0 ? track.rating.toString() : '—',
+    _ => '',
+  };
 
   Widget _tree(BuildContext context) {
     final colors = Theme.of(context).colorScheme;
+    final theme = Theme.of(context);
     return SizedBox(
-      height: 240,
+      height: widget.compact ? 200 : 240,
       child: ListView(
         children: [
+          Semantics(
+            label: 'folder-import',
+            button: true,
+            child: FilledButton.tonalIcon(
+              key: const Key('folder-import'),
+              onPressed: () => unawaited(_importFolder()),
+              icon: const Icon(Icons.folder_open),
+              label: const Text('Importar carpeta'),
+            ),
+          ),
+          TextField(
+            key: const Key('folder-import-path'),
+            controller: _folderPath,
+            decoration: const InputDecoration(
+              labelText: 'Ruta de carpeta',
+              isDense: true,
+              prefixIcon: Icon(Icons.folder_outlined),
+            ),
+          ),
+          Semantics(
+            label: 'playlist-import',
+            button: true,
+            child: FilledButton.tonalIcon(
+              key: const Key('playlist-import'),
+              onPressed: () => unawaited(_importPlaylist()),
+              icon: const Icon(Icons.playlist_play),
+              label: const Text('Importar playlist'),
+            ),
+          ),
+          TextField(
+            key: const Key('playlist-import-source'),
+            controller: _playlistSource,
+            decoration: const InputDecoration(
+              labelText: 'URL o ruta .mix',
+              isDense: true,
+              prefixIcon: Icon(Icons.queue_music_outlined),
+            ),
+          ),
+          const Divider(),
           for (final item in LibraryPanel.treeItems)
             Semantics(
               label: 'library-tree-$item',
@@ -849,7 +1612,7 @@ class _LibraryPanelState extends State<LibraryPanel> {
                 selected: _selectedTree == item,
                 selectedTileColor: colors.primaryContainer,
                 leading: const Icon(Icons.chevron_right),
-                title: Text(item),
+                title: Text(item, style: theme.textTheme.bodySmall),
                 onTap: () => setState(() => _selectedTree = item),
               ),
             ),
@@ -872,11 +1635,13 @@ class _LibraryPanelState extends State<LibraryPanel> {
           onChanged: (value) {
             setState(() {});
             widget.onSearchChanged?.call(value);
+            unawaited(_queryTracks());
           },
-          decoration: const InputDecoration(
+          decoration: InputDecoration(
             labelText: 'Search...',
-            border: OutlineInputBorder(),
-            prefixIcon: Icon(Icons.search),
+            border: const OutlineInputBorder(),
+            isDense: widget.compact,
+            prefixIcon: const Icon(Icons.search),
           ),
         ),
       ),
@@ -885,68 +1650,177 @@ class _LibraryPanelState extends State<LibraryPanel> {
 
   Widget _table(BuildContext context) {
     final theme = Theme.of(context);
+    final colors = theme.colorScheme;
     final tracks = _visibleTracks;
+    // Botones de fila compactos: tres filas caben en la tabla de 130 px.
+    final actionStyle = widget.compact
+        ? OutlinedButton.styleFrom(
+            padding: const EdgeInsets.symmetric(horizontal: 6),
+            minimumSize: Size.zero,
+            tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+          )
+        : null;
+    final actionTextStyle = widget.compact
+        ? theme.textTheme.labelSmall
+        : theme.textTheme.labelLarge;
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        ExcludeSemantics(
-          child: Row(
-            children: [
-              Expanded(
-                  flex: 4,
-                  child: Text('Título', style: theme.textTheme.labelLarge)),
-              Expanded(
-                  flex: 3,
-                  child: Text('Artista', style: theme.textTheme.labelLarge)),
-              Expanded(
-                  flex: 3,
-                  child: Text('Álbum', style: theme.textTheme.labelLarge)),
-              Expanded(
-                  flex: 1,
-                  child: Text('BPM', style: theme.textTheme.labelLarge)),
-              Expanded(
-                  flex: 2,
-                  child: Text('Duración', style: theme.textTheme.labelLarge)),
-            ],
-          ),
-        ),
-        const Divider(),
-        SizedBox(
-          height: 240,
-          child: ListView.builder(
-            itemCount: tracks.length,
-            itemBuilder: (context, index) {
-              final track = tracks[index];
-              final row = Row(
-                children: [
-                  Expanded(flex: 4, child: Text(track.title)),
-                  Expanded(flex: 3, child: Text(track.artist)),
-                  Expanded(flex: 3, child: Text(track.album)),
-                  Expanded(flex: 1, child: Text(track.bpm.round().toString())),
-                  Expanded(flex: 2, child: Text(track.duration)),
-                ],
-              );
-              return Semantics(
-                label: 'library-track-${index + 1}',
-                container: true,
-                child: KeyedSubtree(
-                  key: Key('library-track-${index + 1}'),
-                  child: InkWell(
-                    onTap: () {
-                      setState(() => _selectedRow = index);
-                      widget.onTrackSelected?.call(index);
-                    },
-                    child: Container(
-                      color: _selectedRow == index
-                          ? Theme.of(context).colorScheme.primaryContainer
-                          : null,
-                      child: row,
+        SingleChildScrollView(
+          scrollDirection: Axis.horizontal,
+          child: SizedBox(
+            width: 1180,
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Row(
+                  children: [
+                    for (final column in LibraryPanel.columns)
+                      Expanded(
+                        flex: column.flex,
+                        child: Semantics(
+                          label: 'library-col-${column.id}',
+                          button: true,
+                          child: InkWell(
+                            key: Key('library-col-${column.id}'),
+                            onTap: () => _sortBy(column.id),
+                            // El contenido visible se excluye para que la
+                            // etiqueta `library-col-<id>` no se mezcle con
+                            // el texto de la cabecera en el árbol semántico.
+                            child: ExcludeSemantics(
+                              child: Row(
+                                children: [
+                                  Expanded(
+                                    child: Text(
+                                      column.label,
+                                      style: theme.textTheme.labelLarge,
+                                      overflow: TextOverflow.ellipsis,
+                                      maxLines: 1,
+                                    ),
+                                  ),
+                                  if (_sortColumn == column.id)
+                                    Icon(
+                                      _sortAscending
+                                          ? Icons.arrow_upward
+                                          : Icons.arrow_downward,
+                                      size: 14,
+                                    ),
+                                ],
+                              ),
+                            ),
+                          ),
+                        ),
+                      ),
+                  ],
+                ),
+                const Divider(),
+                SizedBox(
+                  height: widget.compact ? 112 : 240,
+                  child: Semantics(
+                    label: 'library-table',
+                    container: true,
+                    child: ListView.builder(
+                      key: const Key('library-table'),
+                      itemCount: tracks.length,
+                      itemBuilder: (context, index) {
+                        final track = tracks[index];
+                        return Semantics(
+                          label: 'library-track-${index + 1}',
+                          container: true,
+                          child: KeyedSubtree(
+                            key: Key('library-track-${index + 1}'),
+                            child: InkWell(
+                              onTap: () {
+                                setState(() => _selectedRow = index);
+                                widget.onTrackSelected?.call(index);
+                              },
+                              child: Container(
+                                color: _selectedRow == index
+                                    ? colors.primaryContainer
+                                    : null,
+                                child: Column(
+                                  crossAxisAlignment: CrossAxisAlignment.start,
+                                  children: [
+                                    Row(
+                                      children: [
+                                        for (final column
+                                            in LibraryPanel.columns)
+                                          Expanded(
+                                            flex: column.flex,
+                                            child: Text(
+                                              _cellOf(track, column.id),
+                                              overflow: TextOverflow.ellipsis,
+                                              maxLines: 1,
+                                            ),
+                                          ),
+                                      ],
+                                    ),
+                                    Row(
+                                      mainAxisSize: MainAxisSize.min,
+                                      children: [
+                                        for (final deck in const <int>[1, 2])
+                                          Semantics(
+                                            label:
+                                                'library-load-deck-$deck-row-${index + 1}',
+                                            button: true,
+                                            child: Padding(
+                                              padding: const EdgeInsets.only(
+                                                right: 4,
+                                              ),
+                                              child: OutlinedButton.icon(
+                                                key: Key(
+                                                  'library-load-deck-$deck-row-${index + 1}',
+                                                ),
+                                                onPressed: () => unawaited(
+                                                  _loadTrack(track, deck),
+                                                ),
+                                                icon: const Icon(
+                                                  Icons.audiotrack_outlined,
+                                                  size: 14,
+                                                ),
+                                                label: Text(
+                                                  'Cargar en deck $deck',
+                                                  style: actionTextStyle,
+                                                ),
+                                                style: actionStyle,
+                                              ),
+                                            ),
+                                          ),
+                                        Semantics(
+                                          label: 'library-edit-${index + 1}',
+                                          button: true,
+                                          child: OutlinedButton.icon(
+                                            key: Key(
+                                              'library-edit-${index + 1}',
+                                            ),
+                                            onPressed: () =>
+                                                unawaited(_editTrack(track)),
+                                            icon: const Icon(
+                                              Icons.edit_outlined,
+                                              size: 14,
+                                            ),
+                                            label: Text(
+                                              '+ Eliminar/Editar metadatos',
+                                              style: actionTextStyle,
+                                            ),
+                                            style: actionStyle,
+                                          ),
+                                        ),
+                                      ],
+                                    ),
+                                  ],
+                                ),
+                              ),
+                            ),
+                          ),
+                        );
+                      },
                     ),
                   ),
                 ),
-              );
-            },
+              ],
+            ),
           ),
         ),
       ],
@@ -956,6 +1830,7 @@ class _LibraryPanelState extends State<LibraryPanel> {
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
+    final colors = theme.colorScheme;
 
     return LayoutBuilder(
       builder: (context, constraints) {
@@ -969,38 +1844,132 @@ class _LibraryPanelState extends State<LibraryPanel> {
           ],
         );
 
+        final content = Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Text(widget.title, style: theme.textTheme.titleMedium),
+            SizedBox(height: widget.compact ? 4 : 8),
+            if (_notice != null)
+              Padding(
+                padding: const EdgeInsets.only(bottom: 8),
+                child: Text(
+                  _notice!,
+                  key: const Key('library-notice'),
+                  style: TextStyle(color: colors.secondary),
+                ),
+              ),
+            if (narrow) ...[
+              SizedBox(height: 160, child: _tree(context)),
+              const SizedBox(height: 8),
+              searchAndTable,
+            ] else
+              Row(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  SizedBox(width: 180, child: _tree(context)),
+                  const SizedBox(width: 12),
+                  Expanded(child: searchAndTable),
+                ],
+              ),
+          ],
+        );
+
         return Semantics(
           label: 'library-panel',
           container: true,
           child: Card(
             key: const Key('library-panel'),
             child: Padding(
-              padding: const EdgeInsets.all(16),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.stretch,
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  Text(widget.title, style: theme.textTheme.titleMedium),
-                  const SizedBox(height: 8),
-                  if (narrow) ...[
-                    SizedBox(height: 160, child: _tree(context)),
-                    const SizedBox(height: 8),
-                    searchAndTable,
-                  ] else
-                    Row(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        SizedBox(width: 180, child: _tree(context)),
-                        const SizedBox(width: 12),
-                        Expanded(child: searchAndTable),
-                      ],
-                    ),
-                ],
-              ),
+              padding: widget.compact
+                  ? const EdgeInsets.symmetric(horizontal: 8, vertical: 2)
+                  : const EdgeInsets.all(16),
+              // En la franja inferior de PC el desbordamiento se resuelve
+              // dentro del propio panel, nunca con un scroll de página.
+              child: widget.compact
+                  ? SingleChildScrollView(child: content)
+                  : content,
             ),
           ),
         );
       },
+    );
+  }
+}
+
+/// Diálogo de edición de metadatos. Posee sus propios controladores y los
+/// libera al desmontarse, después de la animación de cierre del diálogo.
+class _MetadataDialog extends StatefulWidget {
+  const _MetadataDialog({required this.track});
+
+  final LibraryTrack track;
+
+  static const List<(String, String)> fields = <(String, String)>[
+    ('title', 'Título'),
+    ('artist', 'Artista'),
+    ('year', 'Año'),
+    ('bpm', 'BPM'),
+    ('key', 'Key'),
+  ];
+
+  @override
+  State<_MetadataDialog> createState() => _MetadataDialogState();
+}
+
+class _MetadataDialogState extends State<_MetadataDialog> {
+  late final Map<String, TextEditingController> _controllers;
+
+  @override
+  void initState() {
+    super.initState();
+    _controllers = <String, TextEditingController>{
+      'title': TextEditingController(text: widget.track.title),
+      'artist': TextEditingController(text: widget.track.artist),
+      'year': TextEditingController(text: widget.track.year?.toString() ?? ''),
+      'bpm': TextEditingController(text: widget.track.bpm.toString()),
+      'key': TextEditingController(text: widget.track.key ?? ''),
+    };
+  }
+
+  @override
+  void dispose() {
+    for (final controller in _controllers.values) {
+      controller.dispose();
+    }
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return AlertDialog(
+      title: const Text('Eliminar/Editar metadatos'),
+      content: SingleChildScrollView(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            for (final field in _MetadataDialog.fields)
+              TextField(
+                key: Key('library-edit-${field.$1}'),
+                controller: _controllers[field.$1],
+                decoration: InputDecoration(labelText: field.$2),
+              ),
+          ],
+        ),
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.of(context).pop(),
+          child: const Text('Cancelar'),
+        ),
+        FilledButton(
+          key: const Key('library-edit-save'),
+          onPressed: () => Navigator.of(context).pop(<String, String>{
+            for (final field in _MetadataDialog.fields)
+              field.$1: _controllers[field.$1]!.text,
+          }),
+          child: const Text('Guardar'),
+        ),
+      ],
     );
   }
 }

@@ -58,7 +58,7 @@ class _JuicyHomePageState extends State<JuicyHomePage> {
 
   Widget _mixxxView() {
     return switch (kMixxxTabs[_tabIndex]) {
-      'BIG LIBRARY' => const BigLibraryView(),
+      'BIG LIBRARY' => BigLibraryView(bridge: widget.bridge),
       'WAVEFORMS' => WaveformsView(bridge: widget.bridge),
       '4 DECKS' => FourDecksView(bridge: widget.bridge),
       'MIXER' => DeckPage(bridge: widget.bridge),
@@ -78,13 +78,13 @@ class _JuicyHomePageState extends State<JuicyHomePage> {
       'MCP' => McpStatusPage(bridge: widget.bridge),
       'YT Music' => YtMusicPage(),
       'Biblioteca' => LocalLibraryPage(
-          bridge: widget.bridge,
-          onLoaded: _selectTabMixxx,
-        ),
+        bridge: widget.bridge,
+        onLoaded: _selectTabMixxx,
+      ),
       'Proyectos' => ProjectsPage(
-          bridge: widget.bridge,
-          onLoaded: _selectTabMixxx,
-        ),
+        bridge: widget.bridge,
+        onLoaded: _selectTabMixxx,
+      ),
       _ => _mixxxView(),
     };
   }

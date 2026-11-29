@@ -5,19 +5,25 @@
 //	GET  /health          estado del proceso (no consulta al daemon)
 //	GET  /status          snapshot del daemon
 //	POST /command         {"method":"...","params":{...}} reenviado al daemon
-//	GET  /ws              proxy de los eventos state_changed del daemon
+//	GET  /db/tracks       consulta de pistas (?filter=objeto JSON o texto)
+//	POST /db/import       {"path":"..."} importa una carpeta a la BD
+//	GET  /db/stats        estadísticas de la BD
+//	GET  /stems           estado de stems (?deck=1|2)
+//	GET  /ws              proxy de los eventos state_changed y db_changed
 //
 // CORS se permite solo a orígenes localhost. Nunca se registran parámetros,
 // tokens ni secretos en los logs.
 package api
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
 	"log"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -47,22 +53,25 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/health", s.health)
 	mux.HandleFunc("/status", s.status)
 	mux.HandleFunc("/command", s.command)
+	mux.HandleFunc("/db/tracks", s.dbTracks)
+	mux.HandleFunc("/db/import", s.dbImport)
+	mux.HandleFunc("/db/stats", s.dbStats)
+	mux.HandleFunc("/stems", s.stems)
 	mux.HandleFunc("/ws", s.websocket)
 	return localOnlyCORS(mux)
 }
 
 // StartPushPump mantiene una conexión de suscripción al daemon y reparte cada
-// state_changed a los clientes WebSocket conectados. Se reconecta ante cortes.
+// push a los clientes WebSocket conectados. Acepta `state_changed` y
+// `db_changed`; el objeto del daemon se reenvía tal cual, sin registrarlo.
+// Se reconecta ante cortes.
 func (s *Server) StartPushPump(ctx context.Context) {
 	for ctx.Err() == nil {
-		err := s.bridge.ListenPushes(ctx, func(state json.RawMessage) {
-			payload, marshalErr := json.Marshal(map[string]any{
-				"event": "state_changed",
-				"state": state,
-			})
-			if marshalErr == nil {
-				s.hub.broadcast(payload)
+		err := s.bridge.ListenEvents(ctx, func(name string, raw json.RawMessage) {
+			if name != "state_changed" && name != "db_changed" {
+				return
 			}
+			s.hub.broadcast(bytes.TrimRight(raw, "\r\n"))
 		})
 		if ctx.Err() != nil {
 			return
@@ -84,6 +93,9 @@ func (s *Server) ListenAndServe(ctx context.Context, addr string) error {
 		Addr:              addr,
 		Handler:           s.Handler(),
 		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       15 * time.Second,
+		WriteTimeout:      30 * time.Second,
+		IdleTimeout:       60 * time.Second,
 	}
 	done := make(chan struct{})
 	go func() {
@@ -160,6 +172,108 @@ func (s *Server) command(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "result": result})
+}
+
+// maxFilterLen limita el tamaño del parámetro `filter` para no regalarle al
+// daemon (ni a los logs) un cuerpo desproporcionado.
+const maxFilterLen = 4096
+
+// dbTracks reenvía GET /db/tracks?filter=... como db_query al daemon. El filtro
+// puede ser un objeto JSON url-codificado o texto libre (se convierte en
+// {"search": "..."}).
+func (s *Server) dbTracks(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		methodNotAllowed(w, "GET")
+		return
+	}
+	filter := strings.TrimSpace(r.URL.Query().Get("filter"))
+	if len(filter) > maxFilterLen {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "filter demasiado largo"})
+		return
+	}
+	filters := map[string]any{}
+	if filter != "" {
+		var decoded any
+		if err := json.Unmarshal([]byte(filter), &decoded); err == nil {
+			if object, ok := decoded.(map[string]any); ok {
+				filters = object
+			} else {
+				filters = map[string]any{"search": fmt.Sprint(decoded)}
+			}
+		} else {
+			filters = map[string]any{"search": filter}
+		}
+	}
+	result, err := s.bridge.Call(r.Context(), "db_query", map[string]any{"filters": filters})
+	if err != nil {
+		writeJSON(w, http.StatusBadGateway, map[string]any{"ok": false, "error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, result)
+}
+
+// dbImport reenvía POST /db/import como db_import_folder al daemon. Solo se
+// acepta un objeto JSON pequeño; se valida `path` pero nunca se imprime.
+func (s *Server) dbImport(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		methodNotAllowed(w, "POST")
+		return
+	}
+	var request map[string]any
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&request); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "JSON inválido"})
+		return
+	}
+	rawPath, ok := request["path"].(string)
+	if !ok || strings.TrimSpace(rawPath) == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "path requerido"})
+		return
+	}
+	result, err := s.bridge.Call(r.Context(), "db_import_folder", request)
+	if err != nil {
+		writeJSON(w, http.StatusBadGateway, map[string]any{"ok": false, "error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "result": result})
+}
+
+// dbStats reenvía GET /db/stats como db_stats al daemon.
+func (s *Server) dbStats(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		methodNotAllowed(w, "GET")
+		return
+	}
+	result, err := s.bridge.Call(r.Context(), "db_stats", nil)
+	if err != nil {
+		writeJSON(w, http.StatusBadGateway, map[string]any{"ok": false, "error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, result)
+}
+
+// stems reenvía GET /stems?deck=1|2 como stems_get al daemon.
+func (s *Server) stems(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		methodNotAllowed(w, "GET")
+		return
+	}
+	deck, err := strconv.Atoi(strings.TrimSpace(r.URL.Query().Get("deck")))
+	if err != nil || deck < 1 || deck > 2 {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "deck debe ser 1 o 2"})
+		return
+	}
+	params := map[string]any{"deck": deck}
+	// El daemon identifica los stems por pista; si el deck tiene una cargada,
+	// se añade su ruta como alias sin perder el parámetro público `deck`.
+	if trackPath := s.bridge.DeckTrackPath(r.Context(), deck); trackPath != "" {
+		params["path"] = trackPath
+	}
+	result, err := s.bridge.Call(r.Context(), "stems_get", params)
+	if err != nil {
+		writeJSON(w, http.StatusBadGateway, map[string]any{"ok": false, "error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, result)
 }
 
 func (s *Server) websocket(w http.ResponseWriter, r *http.Request) {

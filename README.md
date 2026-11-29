@@ -4,6 +4,20 @@ Producto **nuevo** (no fork de Mixxx; no reutiliza su código GPL; licencia MIT)
 App de DJ con núcleo Rust, interfaz Flutter Material 3, audio real, puente local
 para la UI, servidor MCP y una integración de metadatos con YouTube Music.
 
+## Estado: M1 + M2 + M3 + M4 funcionales
+
+**M4:** base SQLite relacional (`juicy-db`: carpetas, tracks, playlists,
+playlist_tracks, stem_state) con importación de carpetas, búsqueda/filtros,
+edición de metadatos y tools MCP bidireccionales. Interfaz a pantalla completa
+con 2 decks, rack de 4 stems por deck (BASS/LOW/HIGH/AIR, ganancia y mute),
+mixer, árbol de carpetas y tabla con Título/Artista/Año/BPM/Key/Duración/Fecha
+de adición/Fecha de lanzamiento/Álbum. Los cambios externos vía MCP llegan a la
+UI por el evento `db_changed`. Stems por bandas en tiempo real; adaptador
+`DemucsSeparator` preparado (demucs no instalado).
+
+**M3:** hotcues, loops, sync/quantize, efectos (filtro real), grabación WAV y
+gateway Go con MCP + REST/WebSocket.
+
 ## Estado: M1 + M2 funcionales
 
 **M2:** ajustes persistentes (`quantize`, `autoplay`, `vinyl_mode`, host/puerto,

@@ -18,6 +18,7 @@ path = "src/main.rs"
 juicy-core = { path = "../juicy-core" }
 juicy-library = { path = "../juicy-library" }
 juicy-audio = { path = "../juicy-audio" }
+juicy-db = { path = "../juicy-db" }
 juicy-ytmusic = { path = "../juicy-ytmusic" }
 juicy-format = { path = "../juicy-format" }
 serde = { version = "1", features = ["derive"] }

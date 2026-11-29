@@ -27,6 +27,9 @@ abstract class BridgeLike {
   /// Stream de snapshots (push `state_changed` y resultados de `status`).
   Stream<BridgeState> get states;
 
+  /// Cambios en la base de datos (`db_changed`), por defecto vacío para fakes.
+  Stream<Map<String, dynamic>> get dbChanges => const Stream<Map<String, dynamic>>.empty();
+
   /// Cambios de conectividad. Implementación por defecto para fakes simples.
   Stream<bool> get connectionChanges => const Stream<bool>.empty();
 
@@ -61,6 +64,8 @@ class BridgeClient implements BridgeLike {
       StreamController<BridgeState>.broadcast();
   final StreamController<bool> _connectionController =
       StreamController<bool>.broadcast();
+  final StreamController<Map<String, dynamic>> _dbController =
+      StreamController<Map<String, dynamic>>.broadcast();
   final Map<String, Completer<Map<String, dynamic>>> _pending = {};
 
   Socket? _socket;
@@ -79,6 +84,9 @@ class BridgeClient implements BridgeLike {
 
   @override
   Stream<bool> get connectionChanges => _connectionController.stream;
+
+  @override
+  Stream<Map<String, dynamic>> get dbChanges => _dbController.stream;
 
   /// flutter_test ejecuta en un zone falso: abrir un [Socket] ahí deja I/O
   /// pendiente. Los tests inyectan un [BridgeLike] falso, así que el cliente
@@ -174,6 +182,15 @@ class BridgeClient implements BridgeLike {
       if (incoming is Map<String, dynamic>) _publish(incoming);
       return;
     }
+    if (message['event'] == 'db_changed') {
+      final payload = message.containsKey('state')
+          ? message['state']
+          : Map<String, dynamic>.from(message);
+      if (payload is Map<String, dynamic> && !_dbController.isClosed) {
+        _dbController.add(payload);
+      }
+      return;
+    }
 
     final id = message['id'];
     if (id is! String) return;
@@ -244,5 +261,6 @@ class BridgeClient implements BridgeLike {
     _pending.clear();
     _stateController.close();
     _connectionController.close();
+    _dbController.close();
   }
 }

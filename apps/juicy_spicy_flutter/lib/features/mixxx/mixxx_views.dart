@@ -9,7 +9,10 @@ import '../decks/deck_page.dart';
 /// Vista BIG LIBRARY: biblioteca a pantalla completa con árbol, búsqueda y
 /// tabla de pistas (misma semántica que la biblioteca inferior de la mesa).
 class BigLibraryView extends StatelessWidget {
-  const BigLibraryView({super.key});
+  BigLibraryView({super.key, BridgeLike? bridge})
+    : bridge = bridge ?? BridgeClient.instance;
+
+  final BridgeLike bridge;
 
   static const List<LibraryTrack> tracks = <LibraryTrack>[
     LibraryTrack(
@@ -51,9 +54,9 @@ class BigLibraryView extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return const Padding(
-      padding: EdgeInsets.all(16),
-      child: LibraryPanel(title: 'BIG LIBRARY', tracks: tracks),
+    return Padding(
+      padding: const EdgeInsets.all(16),
+      child: LibraryPanel(title: 'BIG LIBRARY', tracks: tracks, bridge: bridge),
     );
   }
 }
@@ -61,38 +64,35 @@ class BigLibraryView extends StatelessWidget {
 /// Vista WAVEFORMS: dos decks con franja de onda amplia y el mezclador.
 class WaveformsView extends StatelessWidget {
   WaveformsView({super.key, BridgeLike? bridge})
-      : bridge = bridge ?? BridgeClient.instance;
+    : bridge = bridge ?? BridgeClient.instance;
 
   final BridgeLike bridge;
 
   @override
-  Widget build(BuildContext context) => DeckPage(
-        bridge: bridge,
-        showLibrary: false,
-        waveformHeight: 150,
-      );
+  Widget build(BuildContext context) =>
+      DeckPage(bridge: bridge, showLibrary: false, waveformHeight: 150);
 }
 
 /// Vista 4 DECKS: cuatro plataformas en rejilla 2x2 y el mezclador.
 class FourDecksView extends StatelessWidget {
   FourDecksView({super.key, BridgeLike? bridge})
-      : bridge = bridge ?? BridgeClient.instance;
+    : bridge = bridge ?? BridgeClient.instance;
 
   final BridgeLike bridge;
 
   @override
   Widget build(BuildContext context) => DeckPage(
-        bridge: bridge,
-        minDecks: 4,
-        showLibrary: false,
-        waveformHeight: 64,
-      );
+    bridge: bridge,
+    minDecks: 4,
+    showLibrary: false,
+    waveformHeight: 64,
+  );
 }
 
 /// Vista MIC/AUX: dos canales con ganancia, encendido y medidor de nivel.
 class MicAuxPage extends StatefulWidget {
   MicAuxPage({super.key, BridgeLike? bridge})
-      : bridge = bridge ?? BridgeClient.instance;
+    : bridge = bridge ?? BridgeClient.instance;
 
   final BridgeLike bridge;
 
@@ -173,8 +173,7 @@ class _MicAuxPageState extends State<MicAuxPage> {
                 child: Slider(
                   key: Key('${channel.toLowerCase()}-gain'),
                   value: _gain[channel] ?? 0.5,
-                  onChanged: (value) =>
-                      setState(() => _gain[channel] = value),
+                  onChanged: (value) => setState(() => _gain[channel] = value),
                   onChangeEnd: (value) => unawaited(_setGain(channel, value)),
                 ),
               ),
@@ -197,9 +196,7 @@ class _MicAuxPageState extends State<MicAuxPage> {
       child: Row(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          for (var index = 0;
-              index < MicAuxPage.channels.length;
-              index++) ...[
+          for (var index = 0; index < MicAuxPage.channels.length; index++) ...[
             if (index > 0) const SizedBox(width: 12),
             _channel(context, MicAuxPage.channels[index]),
           ],
