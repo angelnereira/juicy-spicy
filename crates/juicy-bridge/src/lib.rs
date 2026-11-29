@@ -24,7 +24,9 @@
 //! decodificar; los grandes se devuelven con `analysis: "skipped_large_file"`).
 //! Los controles tipo Mixxx (`gain`, `eq`, `crossfader`, `cue`) y `settings`
 //! viajan en cada snapshot con `#[serde(default)]`, por lo que snapshots
-//! antiguos siguen siendo válidos al deserializarse.
+//! antiguos siguen siendo válidos al deserializarse. Cada deck expone además
+//! `vu: [f32; 2]`: el RMS real por canal medido por el callback de CPAL sobre
+//! las muestras de salida, nunca un valor derivado del BPM.
 //! El transporte usa `std::net::TcpListener` y un hilo por conexión; no hay
 //! dependencias de async runtime. El push lo emite un hilo de eventos único
 //! que escribe en los sockets registrados y descarta los que ya murieron.
@@ -36,6 +38,8 @@
 //! M4 añade la capa de datos (`juicy-db`) y los stems:
 //! `db_import_folder`, `db_query`, `db_playlist_create`, `db_playlist_add`,
 //! `db_track_update`, `db_list_folders`, `db_stats`, `stem_set` y `stems_get`.
+//! M5 añade `db_import_mix` (playlist `.mix` local) y los stems semánticos
+//! `voice`/`bass`/`instruments`/`percussion` con `gain`, `intensity` y `on`.
 //! La base se abre lazy en el hilo de control con la ruta de `JUICY_DB_PATH`;
 //! `stem_set` emite `stems_changed` a los demás clientes. Los stems y los
 //! datos de biblioteca **no** se incluyen en `status` para que el snapshot no
@@ -149,6 +153,23 @@ pub fn set_stem(
     Ok(backend.stems())
 }
 
+/// Igual que [`set_stem`] con intensidad explícita (0..=1).
+pub fn set_stem_with_intensity(
+    backends: &DeckBackends,
+    deck: u8,
+    stem: Stem,
+    gain: f32,
+    intensity: f32,
+    on: bool,
+) -> Result<Vec<StemState>, String> {
+    let mut map = backends
+        .lock()
+        .map_err(|_| "el gestor de backends está envenenado".to_string())?;
+    let backend = map.entry(deck).or_insert_with(CpalBackend::new);
+    backend.set_stem_with_intensity(stem, gain, intensity, on);
+    Ok(backend.stems())
+}
+
 /// Estados de stems del deck en forma JSON.
 fn stems_value(deck: u8, states: &[StemState]) -> Value {
     json!({
@@ -158,6 +179,7 @@ fn stems_value(deck: u8, states: &[StemState]) -> Value {
             "stem": state.stem.as_str(),
             "label": state.stem.band_label(),
             "gain": state.gain,
+            "intensity": state.intensity,
             "on": state.on,
         })).collect::<Vec<_>>(),
     })
@@ -417,6 +439,10 @@ fn handle_request_with_recorder(
     request: Request,
 ) -> (Value, Option<String>) {
     let Request { id, method, params } = request;
+    // El VU es telemetría en vivo del callback de CPAL: se refleja en el
+    // estado antes de despachar para que `status` y los pushes lo incluyan,
+    // sin emitir eventos ni derivarlo del BPM.
+    sync_vu(state, backends);
     match dispatch(state, backends, recorder, &method, &params) {
         Ok((result, push)) => (
             json!({ "id": id, "ok": true, "result": result }),
@@ -700,6 +726,7 @@ fn dispatch(
                     "path": path,
                     "estimated_bpm": analysis.estimated_bpm,
                     "energy": analysis.energy,
+                    "key": analysis.key,
                     "analysis": juicy_library::ANALYSIS_OK,
                 })
             } else if AudioClip::is_supported(file) {
@@ -708,6 +735,7 @@ fn dispatch(
                     "path": path,
                     "estimated_bpm": Value::Null,
                     "energy": 0.0,
+                    "key": juicy_library::read_extra_metadata(file).key,
                     "analysis": juicy_library::ANALYSIS_METADATA_ONLY,
                 })
             } else {
@@ -843,6 +871,21 @@ fn dispatch(
                 .map_err(|e| format!("no se pudo serializar la importación: {e}"))?;
             db_changed_result(result)
         }
+        "db_import_mix" => {
+            let path = params
+                .get("path")
+                .and_then(Value::as_str)
+                .ok_or_else(|| "path requerido (archivo .mix)".to_string())?;
+            if path.trim().is_empty() {
+                return Err("path no puede estar vacío".to_string());
+            }
+            // `load_mix` valida formato/versión; la base se abre en el hilo
+            // de control y el cambio se notifica a los demás clientes.
+            let summary = with_db(|db| db.import_mix(path))?;
+            let result = serde_json::to_value(summary)
+                .map_err(|e| format!("no se pudo serializar la importación: {e}"))?;
+            db_changed_result(result)
+        }
         "db_query" => {
             let raw = params.get("filters").cloned().unwrap_or_else(|| json!({}));
             if !raw.is_object() {
@@ -932,17 +975,32 @@ fn dispatch(
             let raw_stem = params
                 .get("stem")
                 .and_then(Value::as_str)
-                .ok_or_else(|| "stem requerido (bass|low_mid|high|air)".to_string())?;
+                .ok_or_else(|| "stem requerido (voice|bass|instruments|percussion)".to_string())?;
             let stem = Stem::parse(raw_stem)?;
             let gain = params
                 .get("gain")
                 .and_then(Value::as_f64)
                 .ok_or_else(|| "gain requerido".to_string())?;
+            // `intensity` es opcional y se limita a [0, 1] en el backend.
+            let intensity = match params.get("intensity") {
+                None | Some(Value::Null) => 1.0,
+                Some(value) => value
+                    .as_f64()
+                    .filter(|value| (0.0..=1.0).contains(value))
+                    .ok_or_else(|| "intensity debe ser un número en 0..=1".to_string())?,
+            };
             let on = params
                 .get("on")
                 .and_then(Value::as_bool)
                 .ok_or_else(|| "on requerido (booleano)".to_string())?;
-            let states = set_stem(backends, deck, stem, gain as f32, on)?;
+            let states = set_stem_with_intensity(
+                backends,
+                deck,
+                stem,
+                gain as f32,
+                intensity as f32,
+                on,
+            )?;
             let result = stems_value(deck, &states);
             let push = json!({
                 "event": "stems_changed",
@@ -1026,6 +1084,19 @@ fn load_clip_in_deck(
     // ganancia para no perder el estado del deck entre peticiones.
     map.insert(deck, backend);
     result
+}
+
+/// Copia el nivel RMS real de cada backend al snapshot. Se ejecuta al inicio
+/// de cada petición, sin eventos: el VU lo mide el callback de CPAL sobre las
+/// muestras de salida y nunca se calcula a partir del BPM.
+fn sync_vu(state: &AppState, backends: &DeckBackends) {
+    let levels: Vec<(u8, [f32; 2])> = backends
+        .lock()
+        .map(|map| map.iter().map(|(deck, backend)| (*deck, backend.rms())).collect())
+        .unwrap_or_default();
+    for (deck, vu) in levels {
+        state.set_vu(deck, vu);
+    }
 }
 
 fn snapshot_value(state: &AppState) -> Result<Value, String> {
@@ -1523,6 +1594,10 @@ mod tests {
         assert_eq!(response["result"]["analysis"], "ok");
         assert!(response["result"]["estimated_bpm"].is_number());
         assert!(response["result"]["energy"].as_f64().unwrap() > 0.0);
+        assert!(
+            response["result"].get("key").is_some(),
+            "get_analysis debe incluir el campo key: {response}"
+        );
 
         let missing = call_value(
             &state,
@@ -1531,6 +1606,85 @@ mod tests {
         );
         assert_eq!(missing["ok"], false);
         assert!(missing["error"].as_str().unwrap().contains("no encontrado"));
+    }
+
+    /// El VU del backend llega al snapshot que devuelve `status`. En un equipo
+    /// sin dispositivo CPAL el valor es 0; aquí se siembra el atómico que
+    /// compartiría el callback para comprobar el cableado completo.
+    #[test]
+    fn status_includes_real_vu_per_deck() {
+        let state = AppState::with_decks(2);
+        let backends = new_backends();
+        let idle = call_with_backends(&state, &backends, "status", json!({})).0;
+        assert_eq!(idle["result"]["decks"][0]["vu"], json!([0.0, 0.0]));
+        assert_eq!(idle["result"]["decks"][1]["vu"], json!([0.0, 0.0]));
+
+        state.set_vu(1, [0.5, 0.25]);
+        let status = call_with_backends(&state, &backends, "status", json!({})).0;
+        assert_eq!(status["result"]["decks"][0]["vu"], json!([0.5, 0.25]));
+        // El otro deck permanece en silencio: el VU es por deck.
+        assert_eq!(status["result"]["decks"][1]["vu"], json!([0.0, 0.0]));
+    }
+
+    #[test]
+    fn stems_use_semantic_names_and_accept_aliases_with_intensity() {
+        let state = AppState::new();
+        let backends = new_backends();
+        let (response, push) = call_with_backends(
+            &state,
+            &backends,
+            "stem_set",
+            json!({
+                "deck": 1,
+                "stem": "drums",
+                "gain": 1.0,
+                "intensity": 0.4,
+                "on": true
+            }),
+        );
+        assert_eq!(response["ok"], true, "{}", response["error"]);
+        let stems = response["result"]["stems"].as_array().unwrap();
+        let names: Vec<&str> = stems.iter().map(|item| item["stem"].as_str().unwrap()).collect();
+        assert_eq!(names, vec!["bass", "instruments", "percussion", "voice"]);
+        assert!(
+            (stems[2]["intensity"].as_f64().unwrap() - 0.4).abs() < 1e-6,
+            "el alias drums va a percussion con intensidad 0.4"
+        );
+        assert_eq!(stems[2]["gain"], 1.0, "gain e intensity son independientes");
+        assert!(push.unwrap().contains("stems_changed"));
+
+        let aliases = [
+            ("low_mid", "instruments"),
+            ("high", "percussion"),
+            ("air", "voice"),
+            ("vo", "voice"),
+            ("voz", "voice"),
+            ("bajo", "bass"),
+        ];
+        for (alias, canonical) in aliases {
+            let response = call_with_backends(
+                &state,
+                &backends,
+                "stem_set",
+                json!({ "deck": 1, "stem": alias, "gain": 1.0, "on": true }),
+            )
+            .0;
+            assert_eq!(response["ok"], true, "{alias}: {}", response["error"]);
+            let items = response["result"]["stems"].as_array().unwrap();
+            assert!(
+                items.iter().any(|item| item["stem"] == canonical),
+                "{alias} debe mapear a {canonical}"
+            );
+        }
+
+        let bad = call_with_backends(
+            &state,
+            &backends,
+            "stem_set",
+            json!({ "deck": 1, "stem": "bass", "gain": 1.0, "intensity": 1.5, "on": true }),
+        )
+        .0;
+        assert_eq!(bad["ok"], false, "intensity fuera de rango debe fallar");
     }
 
     #[test]

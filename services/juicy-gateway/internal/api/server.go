@@ -6,10 +6,13 @@
 //	GET  /status          snapshot del daemon
 //	POST /command         {"method":"...","params":{...}} reenviado al daemon
 //	GET  /db/tracks       consulta de pistas (?filter=objeto JSON o texto)
+//	GET  /library/search  búsqueda (?q=texto&folder=ruta) como {tracks,count}
 //	POST /db/import       {"path":"..."} importa una carpeta a la BD
 //	GET  /db/stats        estadísticas de la BD
 //	GET  /stems           estado de stems (?deck=1|2)
-//	GET  /ws              proxy de los eventos state_changed y db_changed
+//	GET  /analysis        {key,estimated_bpm,energy} (?path=...)
+//	GET  /vu              VU del deck (?deck=1|2)
+//	GET  /ws              proxy de state_changed, db_changed y vu_changed
 //
 // CORS se permite solo a orígenes localhost. Nunca se registran parámetros,
 // tokens ni secretos en los logs.
@@ -54,21 +57,25 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/status", s.status)
 	mux.HandleFunc("/command", s.command)
 	mux.HandleFunc("/db/tracks", s.dbTracks)
+	mux.HandleFunc("/library/search", s.librarySearch)
 	mux.HandleFunc("/db/import", s.dbImport)
 	mux.HandleFunc("/db/stats", s.dbStats)
 	mux.HandleFunc("/stems", s.stems)
+	mux.HandleFunc("/analysis", s.analysis)
+	mux.HandleFunc("/vu", s.vu)
 	mux.HandleFunc("/ws", s.websocket)
 	return localOnlyCORS(mux)
 }
 
 // StartPushPump mantiene una conexión de suscripción al daemon y reparte cada
-// push a los clientes WebSocket conectados. Acepta `state_changed` y
-// `db_changed`; el objeto del daemon se reenvía tal cual, sin registrarlo.
+// push a los clientes WebSocket conectados. Acepta `state_changed`,
+// `db_changed` y `vu_changed`; el objeto del daemon se reenvía tal cual, sin
+// registrarlo.
 // Se reconecta ante cortes.
 func (s *Server) StartPushPump(ctx context.Context) {
 	for ctx.Err() == nil {
 		err := s.bridge.ListenEvents(ctx, func(name string, raw json.RawMessage) {
-			if name != "state_changed" && name != "db_changed" {
+			if name != "state_changed" && name != "db_changed" && name != "vu_changed" {
 				return
 			}
 			s.hub.broadcast(bytes.TrimRight(raw, "\r\n"))
@@ -212,6 +219,32 @@ func (s *Server) dbTracks(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, result)
 }
 
+// librarySearch reenvía GET /library/search?q=...&folder=... como db_query
+// con filters {search, folder_path} y devuelve {tracks, count}, igual que la
+// tool juicy.library.search. Sin parámetro limit: usa el del daemon.
+func (s *Server) librarySearch(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		methodNotAllowed(w, "GET")
+		return
+	}
+	query := strings.TrimSpace(r.URL.Query().Get("q"))
+	if query == "" || len(query) > maxFilterLen {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "q requerido o demasiado largo"})
+		return
+	}
+	folder := strings.TrimSpace(r.URL.Query().Get("folder"))
+	if len(folder) > maxPathLen {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "folder demasiado largo"})
+		return
+	}
+	result, err := s.bridge.SearchLibrary(r.Context(), query, folder, 0)
+	if err != nil {
+		writeJSON(w, http.StatusBadGateway, map[string]any{"ok": false, "error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, result)
+}
+
 // dbImport reenvía POST /db/import como db_import_folder al daemon. Solo se
 // acepta un objeto JSON pequeño; se valida `path` pero nunca se imprime.
 func (s *Server) dbImport(w http.ResponseWriter, r *http.Request) {
@@ -269,6 +302,50 @@ func (s *Server) stems(w http.ResponseWriter, r *http.Request) {
 		params["path"] = trackPath
 	}
 	result, err := s.bridge.Call(r.Context(), "stems_get", params)
+	if err != nil {
+		writeJSON(w, http.StatusBadGateway, map[string]any{"ok": false, "error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, result)
+}
+
+// maxPathLen limita el parámetro `path` de /analysis igual que maxFilterLen
+// limita `filter`: la ruta nunca se imprime en los logs.
+const maxPathLen = 4096
+
+// analysis reenvía GET /analysis?path=... como get_analysis y devuelve solo
+// {key, estimated_bpm, energy}, igual que la tool juicy.analysis.key.
+func (s *Server) analysis(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		methodNotAllowed(w, "GET")
+		return
+	}
+	path := strings.TrimSpace(r.URL.Query().Get("path"))
+	if path == "" || len(path) > maxPathLen {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "path requerido o demasiado largo"})
+		return
+	}
+	result, err := s.bridge.AnalysisKey(r.Context(), path)
+	if err != nil {
+		writeJSON(w, http.StatusBadGateway, map[string]any{"ok": false, "error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, result)
+}
+
+// vu reenvía GET /vu?deck=1|2 como una lectura de status y devuelve
+// {deck, vu:[f32;2]}, igual que la tool juicy.deck.vu.
+func (s *Server) vu(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		methodNotAllowed(w, "GET")
+		return
+	}
+	deck, err := strconv.Atoi(strings.TrimSpace(r.URL.Query().Get("deck")))
+	if err != nil || deck < 1 || deck > 2 {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "deck debe ser 1 o 2"})
+		return
+	}
+	result, err := s.bridge.DeckVU(r.Context(), deck)
 	if err != nil {
 		writeJSON(w, http.StatusBadGateway, map[string]any{"ok": false, "error": err.Error()})
 		return

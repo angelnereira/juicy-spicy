@@ -15,13 +15,16 @@
 
 #![forbid(unsafe_code)]
 
+use juicy_audio::AudioClip;
 use juicy_format::{MixPlaylist, MixTrack, MIX_FORMAT, MIX_VERSION};
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
 
 /// Extensiones de audio reconocidas por el escáner (en minúsculas).
-pub const SUPPORTED_EXTENSIONS: [&str; 5] = ["mp3", "wav", "flac", "ogg", "m4a"];
+pub const SUPPORTED_EXTENSIONS: [&str; 7] = [
+    "mp3", "wav", "flac", "ogg", "opus", "m4a", "aiff",
+];
 
 /// Tamaño de la ventana de análisis de energía, en muestras.
 pub const ENERGY_WINDOW: usize = 1024;
@@ -77,6 +80,9 @@ pub struct ScannedTrack {
     pub energy: f64,
     /// Estado del análisis; ver las constantes `ANALYSIS_*`.
     pub analysis: String,
+    /// Clave musical detectada por croma (o del tag), si se pudo determinar.
+    #[serde(default)]
+    pub key: Option<String>,
 }
 
 /// Límites aplicados durante un escaneo.
@@ -98,10 +104,13 @@ impl Default for ScanOptions {
 }
 
 /// Resultado del análisis de audio de un archivo WAV.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct AudioAnalysis {
     pub estimated_bpm: Option<f64>,
     pub energy: f64,
+    /// Clave musical estimada por croma (`"C"`, `"Am"`, ...), si hay señal.
+    #[serde(default)]
+    pub key: Option<String>,
 }
 
 impl AudioAnalysis {
@@ -123,6 +132,8 @@ pub struct ExtraMetadata {
     pub key: Option<String>,
     /// Procedencia declarada en el tag (`EncodedBy`/`Publisher`), si existe.
     pub source: Option<String>,
+    /// Letra sin sincronizar de los tags `Lyrics`/`UnsyncLyrics`.
+    pub lyrics: Option<String>,
 }
 
 /// Lee las etiquetas semánticas de un archivo sin decodificar el audio.
@@ -179,6 +190,15 @@ pub fn read_extra_metadata(path: impl AsRef<Path>) -> ExtraMetadata {
             .or_else(|| tag.get_string(ItemKey::Publisher))
             .filter(|value| !value.trim().is_empty())
             .map(|value| value.trim().to_string()),
+        // Letra sincronizada o sin sincronizar; se conserva tal cual para que
+        // `db_import_folder` pueda persistirla y `db_query` buscar en ella.
+        lyrics: [ItemKey::Lyrics, ItemKey::UnsyncLyrics]
+            .into_iter()
+            .find_map(|item| {
+                tag.get_string(item)
+                    .filter(|value| !value.trim().is_empty())
+                    .map(|value| value.trim().to_string())
+            }),
     }
 }
 
@@ -211,11 +231,144 @@ pub fn analyze_wav(path: &Path) -> Result<AudioAnalysis, String> {
         }
     };
 
-    let mono = downmix(&samples, usize::from(spec.channels).max(1));
+    let channels = usize::from(spec.channels).max(1);
+    let mono = downmix(&samples, channels);
+    let clip = AudioClip {
+        sample_rate: spec.sample_rate,
+        channels: channels as u16,
+        samples,
+    };
     Ok(AudioAnalysis {
         estimated_bpm: estimate_bpm(&mono, sample_rate),
         energy: rms(&mono),
+        key: analyze_key(&clip),
     })
+}
+
+/// Ventana del cromagrama (~46 ms a 44.1 kHz).
+pub const KEY_WINDOW: usize = 2_048;
+/// Rango MIDI analizado (C3..B5): suficiente para música dance sin caer en
+/// frecuencias demasiado bajas para ventanas cortas.
+const KEY_MIDI_LOW: i32 = 48;
+const KEY_MIDI_HIGH: i32 = 83;
+
+/// Nombres de las doce clases de nota (con sostenidos).
+const NOTE_NAMES: [&str; 12] = [
+    "C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B",
+];
+
+/// Perfiles de Krumhansl-Schmuckler para modo mayor y menor, con la tónica en
+/// la posición 0. Se correlacionan con el cromagrama para elegir tónica y modo.
+const KRUMHANSL_MAJOR: [f64; 12] = [
+    6.35, 2.23, 3.48, 2.33, 4.38, 4.09, 2.52, 5.19, 2.39, 3.66, 2.29, 2.88,
+];
+const KRUMHANSL_MINOR: [f64; 12] = [
+    6.33, 2.68, 3.52, 5.38, 2.60, 3.53, 2.54, 4.75, 3.98, 2.69, 3.34, 3.17,
+];
+
+/// Detecta la clave musical de un clip agrupando la energía por clase de nota
+/// (cromagrama) y correlacionándola con los perfiles de Krumhansl. Devuelve
+/// p. ej. `"C"` o `"Am"`, o `None` si no hay energía armónica suficiente.
+///
+/// Sin dependencias nuevas: usa el Goertzel sobre 36 semitonos (C3..B5) y
+/// ventanas de [`KEY_WINDOW`] muestras; el clip puede venir de cualquier
+/// formato decodificado por `juicy-audio`.
+pub fn analyze_key(clip: &AudioClip) -> Option<String> {
+    if clip.samples.is_empty() || clip.channels == 0 || clip.sample_rate < 8_000 {
+        return None;
+    }
+    let channels = usize::from(clip.channels).max(1);
+    let mono = downmix(&clip.samples, channels);
+    if mono.len() < KEY_WINDOW {
+        return None;
+    }
+
+    let rate = f64::from(clip.sample_rate);
+    let mut chroma = [0.0f64; 12];
+    for midi in KEY_MIDI_LOW..=KEY_MIDI_HIGH {
+        let frequency = 440.0 * 2.0f64.powf(f64::from(midi - 69) / 12.0);
+        if frequency >= rate * 0.5 {
+            continue;
+        }
+        let coefficient = 2.0 * (std::f64::consts::TAU * frequency / rate).cos();
+        let class = midi.rem_euclid(12) as usize;
+        for window in mono.chunks(KEY_WINDOW) {
+            if window.len() < KEY_WINDOW {
+                continue;
+            }
+            let mut previous = 0.0f64;
+            let mut before = 0.0f64;
+            for &sample in window {
+                let current = f64::from(sample) + coefficient * previous - before;
+                before = previous;
+                previous = current;
+            }
+            let power =
+                previous * previous + before * before - coefficient * previous * before;
+            if power.is_finite() && power > 0.0 {
+                chroma[class] += power;
+            }
+        }
+    }
+
+    let total: f64 = chroma.iter().sum();
+    if !total.is_finite() || total <= 0.0 {
+        return None;
+    }
+    let mean = total / 12.0;
+    if chroma.iter().all(|value| (value - mean).abs() <= f64::EPSILON) {
+        return None; // señal plana: no hay tónica distinguible
+    }
+
+    // Mejor tónica para cada modo. Un tono puro da correlaciones casi
+    // idénticas en mayor y menor: se prefiere mayor salvo ventaja clara del
+    // modo menor (la tercera menor debe estar presente de verdad).
+    let mut best_major: Option<(f64, usize)> = None;
+    let mut best_minor: Option<(f64, usize)> = None;
+    for (minor, profile) in [(false, &KRUMHANSL_MAJOR[..]), (true, &KRUMHANSL_MINOR[..])] {
+        for root in 0..12 {
+            let rotated: Vec<f64> = (0..12).map(|class| profile[(class + 12 - root) % 12]).collect();
+            let score = pearson(&chroma, &rotated);
+            let slot = if minor { &mut best_minor } else { &mut best_major };
+            if slot.is_none_or(|(previous, _)| score > previous) {
+                *slot = Some((score, root));
+            }
+        }
+    }
+    const MINOR_MARGIN: f64 = 0.02;
+    let (root, minor) = match (best_major, best_minor) {
+        (Some((major_score, _)), Some((minor_score, minor_root)))
+            if minor_score > major_score + MINOR_MARGIN =>
+        {
+            (minor_root, true)
+        }
+        (Some((_, major_root)), _) => (major_root, false),
+        (None, Some((_, minor_root))) => (minor_root, true),
+        (None, None) => return None,
+    };
+    let name = NOTE_NAMES[root];
+    Some(if minor { format!("{name}m") } else { name.to_string() })
+}
+
+/// Correlación de Pearson entre el cromagrama y un perfil rotado.
+fn pearson(chroma: &[f64; 12], profile: &[f64]) -> f64 {
+    let mean_chroma = chroma.iter().sum::<f64>() / 12.0;
+    let mean_profile = profile.iter().sum::<f64>() / 12.0;
+    let mut numerator = 0.0;
+    let mut chroma_variance = 0.0;
+    let mut profile_variance = 0.0;
+    for (class, profile_value) in profile.iter().enumerate() {
+        let x = chroma[class] - mean_chroma;
+        let y = *profile_value - mean_profile;
+        numerator += x * y;
+        chroma_variance += x * x;
+        profile_variance += y * y;
+    }
+    if chroma_variance <= 0.0 || profile_variance <= 0.0 {
+        f64::NEG_INFINITY
+    } else {
+        numerator / (chroma_variance * profile_variance).sqrt()
+    }
 }
 
 /// Escanea `path` de forma recursiva y devuelve **como máximo 200 entradas**
@@ -363,23 +516,25 @@ fn scan_file(path: &Path, max_bytes: u64) -> ScannedTrack {
     let too_large = fs::metadata(path)
         .map(|metadata| metadata.len() > max_bytes)
         .unwrap_or(false);
-    let (analysis, estimated_bpm, energy) = if too_large {
-        (ANALYSIS_SKIPPED_LARGE_FILE, None, 0.0)
+    let (analysis, estimated_bpm, energy, key) = if too_large {
+        (ANALYSIS_SKIPPED_LARGE_FILE, None, 0.0, None)
     } else if is_wav(path) {
         match analyze_wav(path) {
             Ok(result) => {
                 if duration_secs <= 0.0 {
                     duration_secs = wav_duration(path).unwrap_or(0.0);
                 }
-                (ANALYSIS_OK, result.estimated_bpm, result.energy)
+                (ANALYSIS_OK, result.estimated_bpm, result.energy, result.key)
             }
-            Err(_) => (ANALYSIS_UNAVAILABLE, None, 0.0),
+            Err(_) => (ANALYSIS_UNAVAILABLE, None, 0.0, None),
         }
     } else if metadata_ok {
-        // MP3/FLAC/OGG/M4A: etiquetas sí, BPM no (no hay decodificador aquí).
-        (ANALYSIS_METADATA_ONLY, None, 0.0)
+        // MP3/FLAC/OGG/M4A/Opus: etiquetas sí, BPM no (no hay decodificador
+        // de BPM aquí); la clave del tag se conserva para la base de datos.
+        let tag_key = read_extra_metadata(path).key;
+        (ANALYSIS_METADATA_ONLY, None, 0.0, tag_key)
     } else {
-        (ANALYSIS_UNAVAILABLE, None, 0.0)
+        (ANALYSIS_UNAVAILABLE, None, 0.0, None)
     };
 
     ScannedTrack {
@@ -391,6 +546,7 @@ fn scan_file(path: &Path, max_bytes: u64) -> ScannedTrack {
         estimated_bpm,
         energy,
         analysis: analysis.to_string(),
+        key,
     }
 }
 
@@ -611,6 +767,63 @@ mod tests {
             writer.write_sample(sample).unwrap();
         }
         writer.finalize().unwrap();
+    }
+
+    /// WAV sintético con un tono puro (16 bits, mono, 44.1 kHz).
+    fn write_tone_track(path: &Path, frequency: f64, seconds: f64) {
+        let spec = WavSpec {
+            channels: 1,
+            sample_rate: 44_100,
+            bits_per_sample: 16,
+            sample_format: SampleFormat::Int,
+        };
+        let mut writer = WavWriter::create(path, spec).unwrap();
+        let total = (seconds * 44_100.0) as usize;
+        for frame in 0..total {
+            let phase = std::f64::consts::TAU * frequency * frame as f64 / 44_100.0;
+            let sample = (0.5 * phase.sin() * 32_767.0) as i16;
+            writer.write_sample(sample).unwrap();
+        }
+        writer.finalize().unwrap();
+    }
+
+    #[test]
+    fn analyze_key_detects_a_known_tone() {
+        let dir = TempDir::new();
+        let a4 = dir.0.join("a4.wav");
+        write_tone_track(&a4, 440.0, 2.0);
+
+        let clip = AudioClip::from_path(&a4).unwrap();
+        assert_eq!(analyze_key(&clip).as_deref(), Some("A"));
+        let analysis = AudioAnalysis::from_wav(&a4).unwrap();
+        assert_eq!(analysis.key.as_deref(), Some("A"));
+
+        let c4 = dir.0.join("c4.wav");
+        write_tone_track(&c4, 261.625_565, 2.0);
+        let clip = AudioClip::from_path(&c4).unwrap();
+        assert_eq!(analyze_key(&clip).as_deref(), Some("C"));
+    }
+
+    #[test]
+    fn analyze_key_returns_none_for_silence_and_short_clips() {
+        let dir = TempDir::new();
+        let silent = dir.0.join("silencio.wav");
+        write_tone_track(&silent, 0.0, 1.0);
+        let clip = AudioClip::from_path(&silent).unwrap();
+        assert_eq!(analyze_key(&clip), None);
+
+        let short = AudioClip { sample_rate: 44_100, channels: 1, samples: vec![0.5; 16] };
+        assert_eq!(analyze_key(&short), None);
+    }
+
+    #[test]
+    fn scan_directory_exposes_detected_key() {
+        let dir = TempDir::new();
+        let wav = dir.0.join("a4.wav");
+        write_tone_track(&wav, 440.0, 2.0);
+        let tracks = scan_directory(&dir.0).unwrap();
+        assert_eq!(tracks[0].key.as_deref(), Some("A"));
+        assert_eq!(tracks[0].analysis, ANALYSIS_OK);
     }
 
     #[test]

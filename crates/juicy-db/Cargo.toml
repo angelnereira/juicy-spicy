@@ -8,6 +8,7 @@ authors.workspace = true
 
 [dependencies]
 juicy-library = { path = "../juicy-library" }
+juicy-format = { path = "../juicy-format" }
 rusqlite = { version = "0.32.1", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

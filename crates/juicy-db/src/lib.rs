@@ -26,7 +26,7 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Versión del esquema; se persiste en `PRAGMA user_version`.
-pub const SCHEMA_VERSION: u32 = 1;
+pub const SCHEMA_VERSION: u32 = 2;
 
 /// Nombre del archivo de base de datos por defecto.
 pub const DB_FILENAME: &str = "juicy.db";
@@ -75,6 +75,7 @@ CREATE TABLE IF NOT EXISTS tracks (
     date_added    TEXT NOT NULL,
     release_date  TEXT,
     source        TEXT,
+    lyrics        TEXT,
     extra_json    TEXT NOT NULL DEFAULT '{}'
 );
 
@@ -142,6 +143,8 @@ pub struct Track {
     pub date_added: String,
     pub release_date: Option<String>,
     pub source: Option<String>,
+    /// Letra sin sincronizar importada de los tags de la pista.
+    pub lyrics: Option<String>,
     pub extra_json: String,
 }
 
@@ -175,6 +178,22 @@ pub struct ImportSummary {
     pub tracks: Vec<Track>,
 }
 
+/// Resultado de importar una playlist `.mix` local.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct MixImportSummary {
+    pub playlist: Playlist,
+    pub source_file: String,
+    pub name: String,
+    pub playlist_id: String,
+    /// Pistas del archivo `.mix`.
+    pub tracks: usize,
+    /// Pistas que ya existían localmente y se vincularon.
+    pub linked: usize,
+    /// Pistas creadas desde los metadatos del `.mix` (`source="youtube"`).
+    pub created: usize,
+    pub tracks_detail: Vec<Track>,
+}
+
 /// Estadísticas globales de la base.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Stats {
@@ -193,8 +212,8 @@ pub struct Stats {
 }
 
 /// Filtros de `query_tracks`. Todo es opcional; los textos se comparan con
-/// `LIKE %valor%` (insensible a mayúsculas) y `search` aplica a título, artista
-/// y álbum a la vez.
+/// `LIKE %valor%` (insensible a mayúsculas) y `search` aplica a título, artista,
+/// álbum, ruta, clave, BPM, año, procedencia, `extra_json` y letra a la vez.
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub struct TrackFilters {
     pub path: Option<String>,
@@ -209,6 +228,9 @@ pub struct TrackFilters {
     pub key: Option<String>,
     pub source: Option<String>,
     pub folder_id: Option<i64>,
+    /// Ruta de la carpeta seleccionada en la UI (se resuelve a `folder_id` o
+    /// a prefijo de `path`; compatible con `folder_id`).
+    pub folder_path: Option<String>,
     /// ID de playlist al que pertenece la pista.
     pub playlist_id: Option<i64>,
     /// Nombre de playlist (se resuelve a ID).
@@ -289,6 +311,11 @@ impl Db {
             .conn
             .query_row("PRAGMA user_version", [], |row| row.get(0))
             .map_err(|e| format!("no se pudo leer user_version: {e}"))?;
+        // Migración v2: letra de las canciones. `ALTER TABLE ADD COLUMN` no
+        // admite IF NOT EXISTS, así que se comprueba `table_info` primero.
+        if version < 2 {
+            self.add_column_if_missing("tracks", "lyrics", "TEXT")?;
+        }
         if version < SCHEMA_VERSION as i64 {
             self.conn
                 .pragma_update(None, "user_version", SCHEMA_VERSION)
@@ -302,6 +329,29 @@ impl Db {
         if foreign_keys != 1 {
             return Err("foreign_keys no está activo en esta conexión".to_string());
         }
+        Ok(())
+    }
+
+    /// Añade una columna a una tabla solo si todavía no existe. Los nombres
+    /// son constantes internas (no entran del protocolo), por lo que la
+    /// interpolación del DDL es segura.
+    fn add_column_if_missing(&self, table: &str, column: &str, definition: &str) -> Result<()> {
+        let mut stmt = self
+            .conn
+            .prepare(&format!("PRAGMA table_info({table})"))
+            .map_err(db_err)?;
+        let names = stmt
+            .query_map([], |row| row.get::<_, String>(1))
+            .map_err(db_err)?
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(db_err)?;
+        drop(stmt);
+        if names.iter().any(|name| name.eq_ignore_ascii_case(column)) {
+            return Ok(());
+        }
+        self.conn
+            .execute(&format!("ALTER TABLE {table} ADD COLUMN {column} {definition}"), [])
+            .map_err(db_err)?;
         Ok(())
     }
 
@@ -345,6 +395,9 @@ impl Db {
                 .map_err(|e| format!("no se pudo serializar extra_json: {e}"))?;
             let source = extra.source.clone().unwrap_or_else(|| "local".to_string());
             let year = extra.year;
+            // El tag manda; si no trae clave se usa la detectada por croma.
+            let key = extra.key.clone().or_else(|| item.key.clone());
+            let lyrics = extra.lyrics.clone();
             let bpm = item.estimated_bpm.filter(|value| value.is_finite());
             let duration = (item.duration_secs.is_finite() && item.duration_secs > 0.0)
                 .then_some(item.duration_secs);
@@ -359,10 +412,11 @@ impl Db {
                     tx.execute(
                         "UPDATE tracks SET folder_id=?2, title=?3, artist=?4, album=?5, \
                          year=?6, key=?7, bpm=?8, duration_secs=?9, energy=?10, \
-                         release_date=?11, source=?12, extra_json=?13 WHERE id=?1",
+                         release_date=?11, source=?12, lyrics=?13, extra_json=?14 WHERE id=?1",
                         params![
                             id, folder_id, item.title, item.artist, item.album, year,
-                            extra.key, bpm, duration, energy, extra.release_date, source, extra_json,
+                            key.as_deref(), bpm, duration, energy, extra.release_date.as_deref(),
+                            source.as_str(), lyrics.as_deref(), extra_json,
                         ],
                     )
                     .map_err(db_err)?;
@@ -372,11 +426,12 @@ impl Db {
                 None => {
                     tx.execute(
                         "INSERT INTO tracks (path, folder_id, title, artist, album, year, key, \
-                         bpm, duration_secs, energy, date_added, release_date, source, extra_json) \
-                         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)",
+                         bpm, duration_secs, energy, date_added, release_date, source, lyrics, extra_json) \
+                         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15)",
                         params![
                             track_path, folder_id, item.title, item.artist, item.album, year,
-                            extra.key, bpm, duration, energy, now, extra.release_date, source, extra_json,
+                            key.as_deref(), bpm, duration, energy, now, extra.release_date.as_deref(),
+                            source.as_str(), lyrics.as_deref(), extra_json,
                         ],
                     )
                     .map_err(db_err)?;
@@ -388,6 +443,123 @@ impl Db {
         }
         tx.commit().map_err(db_err)?;
         Ok(ImportSummary { folder, scanned: scanned.len(), inserted, updated, tracks })
+    }
+
+    /// Importa una playlist `.mix` de solo metadatos. La playlist se crea o
+    /// actualiza por `playlist_id` (o por nombre); cada pista se vincula por
+    /// `video_id`/ruta y, si no existe localmente, se crea con los metadatos
+    /// del `.mix` y `source="youtube"`. Repetir la importación es idempotente.
+    pub fn import_mix(&self, path: impl AsRef<Path>) -> Result<MixImportSummary> {
+        let path = path.as_ref();
+        let mix = juicy_format::load_mix(path)
+            .map_err(|e| format!("no se pudo leer el archivo .mix {}: {e}", path.display()))?;
+        if mix.name.trim().is_empty() {
+            return Err("el nombre de la playlist del .mix no puede estar vacío".to_string());
+        }
+        let source_url = (!mix.source_url.trim().is_empty()).then(|| mix.source_url.trim());
+        let now = now_utc();
+        let tx = self.conn.unchecked_transaction().map_err(db_err)?;
+
+        // Upsert de la playlist: primero por playlist_id, luego por nombre.
+        let found: Option<i64> = tx
+            .query_row(
+                "SELECT id FROM playlists WHERE playlist_id=?1 ORDER BY id LIMIT 1",
+                params![mix.playlist_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(db_err)?;
+        let found = match found {
+            Some(id) => Some(id),
+            None => tx
+                .query_row(
+                    "SELECT id FROM playlists WHERE name=?1 ORDER BY id LIMIT 1",
+                    params![mix.name],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(db_err)?,
+        };
+        let playlist_id = match found {
+            Some(id) => {
+                tx.execute(
+                    "UPDATE playlists SET name=?2, source_url=?3, playlist_id=?4, updated_at=?5 \
+                     WHERE id=?1",
+                    params![id, mix.name.trim(), source_url, mix.playlist_id, now],
+                )
+                .map_err(db_err)?;
+                id
+            }
+            None => {
+                tx.execute(
+                    "INSERT INTO playlists (name, source_url, playlist_id, created_at, updated_at) \
+                     VALUES (?1,?2,?3,?4,?4)",
+                    params![mix.name.trim(), source_url, mix.playlist_id, now],
+                )
+                .map_err(db_err)?;
+                tx.last_insert_rowid()
+            }
+        };
+
+        let mut tracks: Vec<&juicy_format::MixTrack> = mix.tracks.iter().collect();
+        tracks.sort_by_key(|item| item.position);
+        let mut linked = 0usize;
+        let mut created = 0usize;
+        let mut detail = Vec::with_capacity(tracks.len());
+
+        for item in tracks {
+            let track_id = match find_track_id(&tx, &item.video_id)? {
+                Some(id) => {
+                    linked += 1;
+                    id
+                }
+                None => {
+                    let title = non_empty_or(&item.title, "Desconocido");
+                    let artist = non_empty_or(&item.artist, "Desconocido");
+                    let duration = parse_iso_duration(item.duration.as_deref());
+                    let extra = serde_json::json!({
+                        "video_id": item.video_id,
+                        "mix": mix.name,
+                        "position": item.position,
+                    });
+                    let extra_json = serde_json::to_string(&extra)
+                        .map_err(|e| format!("no se pudo serializar extra_json: {e}"))?;
+                    tx.execute(
+                        "INSERT INTO tracks (path, title, artist, album, year, key, bpm, \
+                         duration_secs, energy, date_added, release_date, source, lyrics, extra_json) \
+                         VALUES (?1,?2,?3,'Desconocido',NULL,NULL,NULL,?4,NULL,?5,NULL,'youtube',NULL,?6)",
+                        params![item.video_id, title, artist, duration, now, extra_json],
+                    )
+                    .map_err(db_err)?;
+                    created += 1;
+                    tx.last_insert_rowid()
+                }
+            };
+            tx.execute(
+                "INSERT INTO playlist_tracks (playlist_id, track_id, position) VALUES (?1,?2,?3) \
+                 ON CONFLICT(playlist_id, track_id) DO UPDATE SET position=excluded.position",
+                params![playlist_id, track_id, item.position as i64],
+            )
+            .map_err(db_err)?;
+            detail.push(read_track(&tx, track_id)?);
+        }
+        tx.execute(
+            "UPDATE playlists SET updated_at=?2 WHERE id=?1",
+            params![playlist_id, now],
+        )
+        .map_err(db_err)?;
+        tx.commit().map_err(db_err)?;
+
+        Ok(MixImportSummary {
+            playlist: self.playlist_by_id(playlist_id)?,
+            source_file: path.to_string_lossy().into_owned(),
+            name: mix.name,
+            playlist_id: mix.playlist_id,
+            tracks: mix.tracks.len(),
+            linked,
+            created,
+            tracks_detail: detail,
+        })
     }
 
     /// Crea una playlist. `source_url` y `playlist_id` son opcionales.
@@ -491,12 +663,36 @@ impl Db {
             clauses.push("folder_id=?".to_string());
             values.push(Box::new(folder));
         }
+        if let Some(folder_path) = filters.folder_path {
+            // La carpeta seleccionada puede venir como ruta canónica o como la
+            // que envió la UI: se acepta cualquiera de las dos como prefijo.
+            let canonical = normalize_string_path(&folder_path);
+            let raw_prefix = format!("{}%", folder_path.trim_end_matches(['/', '\\']));
+            let canonical_prefix = format!("{}%", canonical.trim_end_matches(['/', '\\']));
+            clauses.push(
+                "(folder_id IN (SELECT id FROM folders WHERE path=? COLLATE NOCASE) \
+                  OR path LIKE ? COLLATE NOCASE OR path LIKE ? COLLATE NOCASE)".to_string(),
+            );
+            values.push(Box::new(folder_path));
+            values.push(Box::new(raw_prefix));
+            values.push(Box::new(canonical_prefix));
+        }
         if let Some(search) = filters.search {
-            clauses.push("(title LIKE ? COLLATE NOCASE OR artist LIKE ? COLLATE NOCASE OR album LIKE ? COLLATE NOCASE)".to_string());
+            // Búsqueda total: textos, claves, numéricos convertidos a texto y
+            // metadatos serializados. `LIKE` de SQLite ya es insensible a
+            // mayúsculas en ASCII; `COLLATE NOCASE` lo hace explícito.
+            clauses.push(
+                "(title LIKE ? COLLATE NOCASE OR artist LIKE ? COLLATE NOCASE \
+                  OR album LIKE ? COLLATE NOCASE OR path LIKE ? COLLATE NOCASE \
+                  OR key LIKE ? COLLATE NOCASE OR CAST(bpm AS TEXT) LIKE ? COLLATE NOCASE \
+                  OR CAST(year AS TEXT) LIKE ? COLLATE NOCASE \
+                  OR source LIKE ? COLLATE NOCASE OR extra_json LIKE ? COLLATE NOCASE \
+                  OR lyrics LIKE ? COLLATE NOCASE)".to_string(),
+            );
             let pattern = format!("%{search}%");
-            values.push(Box::new(pattern.clone()));
-            values.push(Box::new(pattern.clone()));
-            values.push(Box::new(pattern));
+            for _ in 0..10 {
+                values.push(Box::new(pattern.clone()));
+            }
         }
         if let Some(playlist) = filters.playlist_id {
             clauses.push("id IN (SELECT track_id FROM playlist_tracks WHERE playlist_id=?)".to_string());
@@ -524,7 +720,7 @@ impl Db {
 
         let sql = format!(
             "SELECT id, path, folder_id, title, artist, album, year, key, bpm, \
-             duration_secs, energy, date_added, release_date, source, extra_json \
+             duration_secs, energy, date_added, release_date, source, lyrics, extra_json \
              FROM tracks {where} ORDER BY {order_by} {direction}, id ASC LIMIT ? OFFSET ?",
             where = if clauses.is_empty() { String::new() } else { format!("WHERE {}", clauses.join(" AND ")) },
         );
@@ -548,7 +744,7 @@ impl Db {
                 .conn
                 .query_row(
                     "SELECT id, path, folder_id, title, artist, album, year, key, bpm, \
-                     duration_secs, energy, date_added, release_date, source, extra_json \
+                     duration_secs, energy, date_added, release_date, source, lyrics, extra_json \
                      FROM tracks WHERE path=?1",
                     params![candidate],
                     map_track,
@@ -689,7 +885,7 @@ impl Db {
             .prepare(
                 "SELECT pt.position, t.id, t.path, t.folder_id, t.title, t.artist, t.album, \
                  t.year, t.key, t.bpm, t.duration_secs, t.energy, t.date_added, \
-                 t.release_date, t.source, t.extra_json \
+                 t.release_date, t.source, t.lyrics, t.extra_json \
                  FROM playlist_tracks pt JOIN tracks t ON t.id=pt.track_id \
                  WHERE pt.playlist_id=?1 ORDER BY pt.position, t.id",
             )
@@ -712,7 +908,8 @@ impl Db {
                     date_added: row.get(12)?,
                     release_date: row.get(13)?,
                     source: row.get(14)?,
-                    extra_json: row.get(15)?,
+                    lyrics: row.get(15)?,
+                    extra_json: row.get(16)?,
                 }))
             })
             .map_err(db_err)?;
@@ -801,6 +998,53 @@ impl Db {
     }
 }
 
+/// Busca un `track_id` por ruta canónica o por identificador literal (p. ej.
+/// un `video_id` de YouTube). Se usa dentro de transacciones de importación.
+fn find_track_id(conn: &Connection, key: &str) -> Result<Option<i64>> {
+    let normalized = normalize_string_path(key);
+    for candidate in [key, normalized.as_str()] {
+        let found = conn
+            .query_row("SELECT id FROM tracks WHERE path=?1", params![candidate], |row| row.get(0))
+            .optional()
+            .map_err(db_err)?;
+        if found.is_some() {
+            return Ok(found);
+        }
+    }
+    Ok(None)
+}
+
+/// Texto no vacío o valor por defecto.
+fn non_empty_or<'a>(value: &'a str, fallback: &'a str) -> &'a str {
+    let trimmed = value.trim();
+    if trimmed.is_empty() { fallback } else { trimmed }
+}
+
+/// Parsea la duración ISO-8601 de YouTube (`PT3M27S`, `PT45S`, `PT2M`).
+fn parse_iso_duration(raw: Option<&str>) -> Option<f64> {
+    let body = raw?.trim().strip_prefix('P')?.strip_prefix('T')?;
+    let mut total = 0.0f64;
+    let mut number = String::new();
+    for character in body.chars() {
+        if character.is_ascii_digit() || character == '.' {
+            number.push(character);
+        } else {
+            let value: f64 = number.parse().ok()?;
+            total += match character {
+                'H' => value * 3_600.0,
+                'M' => value * 60.0,
+                'S' => value,
+                _ => return None,
+            };
+            number.clear();
+        }
+    }
+    if !number.is_empty() || !total.is_finite() || total <= 0.0 {
+        return None;
+    }
+    Some(total)
+}
+
 fn db_err(error: rusqlite::Error) -> String {
     format!("error de base de datos: {error}")
 }
@@ -821,14 +1065,15 @@ fn map_track(row: &rusqlite::Row<'_>) -> std::result::Result<Track, rusqlite::Er
         date_added: row.get(11)?,
         release_date: row.get(12)?,
         source: row.get(13)?,
-        extra_json: row.get(14)?,
+        lyrics: row.get(14)?,
+        extra_json: row.get(15)?,
     })
 }
 
 fn read_track(conn: &Connection, id: i64) -> Result<Track> {
     conn.query_row(
         "SELECT id, path, folder_id, title, artist, album, year, key, bpm, \
-         duration_secs, energy, date_added, release_date, source, extra_json FROM tracks WHERE id=?1",
+         duration_secs, energy, date_added, release_date, source, lyrics, extra_json FROM tracks WHERE id=?1",
         params![id],
         map_track,
     )
@@ -1007,6 +1252,155 @@ mod tests {
         assert_eq!(stats.playlists, 1);
         assert_eq!(stats.playlist_tracks, 2);
         assert_eq!(stats.stem_states, 1);
+    }
+
+    /// Columna añadida por la migración v2, comprobada de forma idempotente.
+    #[test]
+    fn migration_v2_adds_lyrics_column_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("juicy.db");
+        let db = Db::open_at(&path).unwrap();
+        assert_eq!(pragma(&db, "user_version"), "2");
+        assert!(db.connection().prepare("SELECT lyrics FROM tracks LIMIT 0").is_ok());
+
+        // Simulamos una base v1 sin la columna y reabrimos: debe migrar sola.
+        db.connection()
+            .execute_batch("PRAGMA user_version=1; ALTER TABLE tracks DROP COLUMN lyrics;")
+            .unwrap();
+        drop(db);
+        let db = Db::open_at(&path).unwrap();
+        assert_eq!(pragma(&db, "user_version"), "2");
+        assert!(db.connection().prepare("SELECT lyrics FROM tracks LIMIT 0").is_ok());
+        drop(db);
+        let db = Db::open_at(&path).unwrap();
+        assert_eq!(db.stats().unwrap().schema_version, SCHEMA_VERSION);
+    }
+
+    #[test]
+    fn import_mix_links_local_tracks_and_creates_youtube_tracks() {
+        use juicy_format::{save_mix, MixPlaylist, MixTrack, MIX_FORMAT, MIX_VERSION};
+
+        let dir = tempfile::tempdir().unwrap();
+        let assets = dir.path().join("assets");
+        fs::create_dir_all(&assets).unwrap();
+        fs::copy(demo_wav(), assets.join("demo.wav")).unwrap();
+        let db = Db::open_at(dir.path().join("db.sqlite")).unwrap();
+        let summary = db.import_folder(&assets).unwrap();
+        let local_path = summary.tracks[0].path.clone();
+
+        let mix = MixPlaylist {
+            format: MIX_FORMAT.to_string(),
+            version: MIX_VERSION,
+            name: "Dancehall Planet".to_string(),
+            source_url: "https://music.youtube.com/playlist?list=PL123".to_string(),
+            playlist_id: "PL123".to_string(),
+            tracks: vec![
+                MixTrack {
+                    video_id: local_path.clone(),
+                    title: "demo".to_string(),
+                    artist: "Dancehall Planet".to_string(),
+                    duration: Some("PT6S".to_string()),
+                    position: 1,
+                },
+                MixTrack {
+                    video_id: "dQw4w9WgXcQ".to_string(),
+                    title: "Sunset".to_string(),
+                    artist: "Dancehall Planet".to_string(),
+                    duration: Some("PT3M27S".to_string()),
+                    position: 2,
+                },
+            ],
+        };
+        let mix_path = dir.path().join("playlist.mix");
+        save_mix(&mix_path, &mix).unwrap();
+
+        let first = db.import_mix(&mix_path).unwrap();
+        assert_eq!(first.playlist.name, "Dancehall Planet");
+        assert_eq!(first.playlist.playlist_id.as_deref(), Some("PL123"));
+        assert_eq!(first.tracks, 2);
+        assert_eq!(first.linked, 1, "la pista local ya existía");
+        assert_eq!(first.created, 1, "la de YouTube se crea desde el .mix");
+        let created = first
+            .tracks_detail
+            .iter()
+            .find(|track| track.path == "dQw4w9WgXcQ")
+            .expect("pista creada");
+        assert_eq!(created.source.as_deref(), Some("youtube"));
+        assert_eq!(created.duration_secs, Some(207.0));
+        assert_eq!(created.title, "Sunset");
+        assert!(created.extra_json.contains("dQw4w9WgXcQ"));
+        assert_eq!(first.playlist.name, db.list_playlists().unwrap()[0].name);
+
+        let second = db.import_mix(&mix_path).unwrap();
+        assert_eq!(second.linked, 2, "reimportar no crea duplicados");
+        assert_eq!(second.created, 0);
+        assert_eq!(db.stats().unwrap().playlist_tracks, 2);
+        assert_eq!(db.playlist_tracks(&first.playlist.id.to_string()).unwrap().len(), 2);
+
+        assert!(db.import_mix(&dir.path().join("no-existe.mix")).is_err());
+    }
+
+    #[test]
+    fn query_tracks_search_total_and_folder_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open_at(dir.path().join("db.sqlite")).unwrap();
+        let folder_path = dir.path().join("music").to_string_lossy().into_owned();
+        db.conn
+            .execute(
+                "INSERT INTO folders (path, name, scanned_at) VALUES (?1,'music','2026-01-01T00:00:00Z')",
+                params![folder_path],
+            )
+            .unwrap();
+        let folder_id: i64 = db
+            .connection()
+            .query_row("SELECT id FROM folders WHERE path=?1", params![folder_path], |row| row.get(0))
+            .unwrap();
+        db.conn
+            .execute(
+                "INSERT INTO tracks (path, folder_id, title, artist, album, year, key, bpm, \
+                 source, lyrics, extra_json, date_added) \
+                 VALUES ('/a.mp3', ?1, 'Sunset', 'DP', 'Planet', 2021, 'Am', 128.0, \
+                 'youtube', 'estribillo de prueba', '{\"video_id\":\"abc\"}', '2026-01-01T00:00:00Z')",
+                params![folder_id],
+            )
+            .unwrap();
+        db.conn
+            .execute(
+                "INSERT INTO tracks (path, title, artist, album, date_added) \
+                 VALUES ('/b.mp3', 'Otro', 'Otro', 'Otro', '2026-01-01T00:00:00Z')",
+                [],
+            )
+            .unwrap();
+
+        let search = |term: &str| {
+            db.query_tracks(TrackFilters {
+                search: Some(term.to_string()),
+                ..Default::default()
+            })
+            .unwrap()
+        };
+        for term in [
+            "sunset", "DP", "planet", "/a.mp3", "Am", "128", "2021", "youtube", "abc",
+            "ESTRIBILLO",
+        ] {
+            let rows = search(term);
+            assert_eq!(rows.len(), 1, "search '{term}' debería encontrar /a.mp3");
+            assert_eq!(rows[0].path, "/a.mp3");
+        }
+        assert!(search("no-existe").is_empty());
+
+        let by_folder = db
+            .query_tracks(TrackFilters {
+                folder_path: Some(folder_path.clone()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(by_folder.len(), 1, "folder_path acota a la carpeta elegida");
+        assert_eq!(by_folder[0].path, "/a.mp3");
+        let by_id = db
+            .query_tracks(TrackFilters { folder_id: Some(folder_id), ..Default::default() })
+            .unwrap();
+        assert_eq!(by_id.len(), 1);
     }
 
     #[test]

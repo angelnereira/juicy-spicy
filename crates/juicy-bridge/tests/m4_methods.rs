@@ -124,7 +124,7 @@ fn import_query_folders_and_stats_over_tcp() {
     assert!(folders.iter().any(|folder| !folder["path"].as_str().unwrap().is_empty()));
 
     let stats = ok(&send(&mut client, request("s", "db_stats", json!({}))));
-    assert_eq!(stats["schema_version"], 1);
+    assert_eq!(stats["schema_version"], 2);
     assert!(stats["tracks"].as_u64().unwrap() >= 1);
     assert!(stats["folders"].as_u64().unwrap() >= 1);
     assert!(stats["db_path"].as_str().unwrap().contains("juicy.db"));
@@ -196,20 +196,29 @@ fn stem_set_and_stems_get_push_to_other_clients() {
     assert_eq!(stems.len(), 4);
     assert_eq!(stems[0]["stem"], "bass");
     assert_eq!(stems[0]["gain"], 1.5);
+    assert_eq!(stems[0]["intensity"], 1.0, "intensity por defecto");
     assert_eq!(stems[0]["on"], true);
 
-    // Push a otros: el originante recibió su respuesta, no un push.
-    let mut push = String::new();
-    observer.read_line(&mut push).unwrap();
-    let push: Value = serde_json::from_str(push.trim()).unwrap();
+    // Push a otros: el originante recibió su respuesta, no un push. Otros
+    // tests del mismo daemon pueden emitir `db_changed`; se ignoran hasta
+    // llegar al `stems_changed` que corresponde a esta petición.
+    let push = loop {
+        let mut line = String::new();
+        observer.read_line(&mut line).unwrap();
+        let event: Value = serde_json::from_str(line.trim()).unwrap();
+        if event["event"] == "stems_changed" {
+            break event;
+        }
+    };
     assert_eq!(push["event"], "stems_changed");
     assert_eq!(push["deck"], 1);
     assert_eq!(push["stems"][0]["gain"], 1.5);
 
     let get = ok(&send(&mut origin, request("st2", "stems_get", json!({ "deck": 1 }))));
     assert_eq!(get["stems"][0]["gain"], 1.5);
-    assert_eq!(get["stems"][1]["stem"], "low_mid");
-    assert_eq!(get["stems"][3]["stem"], "air");
+    assert_eq!(get["stems"][1]["stem"], "instruments");
+    assert_eq!(get["stems"][2]["stem"], "percussion");
+    assert_eq!(get["stems"][3]["stem"], "voice");
 
     let muted = ok(&send(&mut origin, request(
         "st3",
@@ -217,7 +226,7 @@ fn stem_set_and_stems_get_push_to_other_clients() {
         json!({ "deck": 2, "stem": "vocals", "gain": 0.25, "on": false }),
     )));
     assert_eq!(muted["deck"], 2);
-    assert_eq!(muted["stems"][3]["stem"], "air");
+    assert_eq!(muted["stems"][3]["stem"], "voice");
     assert_eq!(muted["stems"][3]["on"], false);
     assert_eq!(muted["stems"][0]["gain"], 1.0, "los decks son independientes");
 

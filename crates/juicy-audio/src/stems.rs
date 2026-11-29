@@ -25,39 +25,47 @@ pub const BAND_ENGINE: &str = "bands";
 /// Nombre del ejecutable que se buscará en `PATH` para el adaptador.
 pub const DEMUC_EXECUTABLE: &str = "demucs";
 
-/// Los cuatro stems en orden de banda (de grave a agudo).
+/// Los cuatro stems semánticos en orden de banda (de grave a agudo).
+///
+/// Los nombres antiguos (`low_mid`, `high`, `air`) siguen aceptándose como
+/// alias de entrada, pero la salida siempre usa los nombres semánticos.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum Stem {
-    /// < 250 Hz
+    /// Bajo: < 250 Hz.
     Bass,
-    /// 250 Hz – 2 kHz
-    LowMid,
-    /// 2 kHz – 8 kHz
-    High,
-    /// > 8 kHz (aproximación de voz/aire)
-    Air,
+    /// Instrumentos: 250 Hz – 2 kHz (armonía y melodía).
+    Instruments,
+    /// Percusión: 2 kHz – 8 kHz (transitorios y presencia).
+    Percussion,
+    /// Voz: > 8 kHz (aproximación de voz/aire del cross-over).
+    Voice,
 }
 
 impl Stem {
-    pub const ALL: [Stem; 4] = [Stem::Bass, Stem::LowMid, Stem::High, Stem::Air];
+    pub const ALL: [Stem; 4] = [
+        Stem::Bass,
+        Stem::Instruments,
+        Stem::Percussion,
+        Stem::Voice,
+    ];
 
-    /// Nombre canónico usado en JSON y en la base de datos.
+    /// Nombre canónico usado en JSON y en el snapshot.
     pub fn as_str(self) -> &'static str {
         match self {
             Stem::Bass => "bass",
-            Stem::LowMid => "low_mid",
-            Stem::High => "high",
-            Stem::Air => "air",
+            Stem::Instruments => "instruments",
+            Stem::Percussion => "percussion",
+            Stem::Voice => "voice",
         }
     }
 
     /// Rango de frecuencias legible para la UI.
     pub fn band_label(self) -> &'static str {
         match self {
-            Stem::Bass => "<250Hz",
-            Stem::LowMid => "250-2kHz",
-            Stem::High => "2k-8kHz",
-            Stem::Air => ">8kHz (aprox. vocal)",
+            Stem::Bass => "<250Hz (bajo)",
+            Stem::Instruments => "250-2kHz (instrumentos)",
+            Stem::Percussion => "2k-8kHz (percusión)",
+            Stem::Voice => ">8kHz (voz)",
         }
     }
 
@@ -65,21 +73,23 @@ impl Stem {
     pub fn index(self) -> usize {
         match self {
             Stem::Bass => 0,
-            Stem::LowMid => 1,
-            Stem::High => 2,
-            Stem::Air => 3,
+            Stem::Instruments => 1,
+            Stem::Percussion => 2,
+            Stem::Voice => 3,
         }
     }
 
-    /// Acepta los nombres canónicos y alias habituales de la UI.
+    /// Acepta los nombres semánticos y los alias históricos de la UI/DB.
     pub fn parse(raw: &str) -> Result<Self, String> {
         match raw.trim().to_ascii_lowercase().replace(['-', ' '], "_").as_str() {
-            "bass" | "low" | "lows" | "sub" | "subbass" => Ok(Stem::Bass),
-            "low_mid" | "lowmid" | "mid" | "mids" => Ok(Stem::LowMid),
-            "high" | "highs" | "treble" => Ok(Stem::High),
-            "air" | "vocal" | "vocals" | "voice" => Ok(Stem::Air),
+            "bass" | "low" | "lows" | "sub" | "subbass" | "bajo" => Ok(Stem::Bass),
+            "instruments" | "instrument" | "instrumentos" | "low_mid" | "lowmid" | "mid"
+            | "mids" => Ok(Stem::Instruments),
+            "percussion" | "perc" | "drums" | "drum" | "high" | "highs" | "treble"
+            | "percusión" => Ok(Stem::Percussion),
+            "voice" | "voz" | "vo" | "vocal" | "vocals" | "air" => Ok(Stem::Voice),
             other => Err(format!(
-                "stem desconocido: {other} (usa bass|low_mid|high|air)"
+                "stem desconocido: {other} (usa voice|bass|instruments|percussion)"
             )),
         }
     }
@@ -89,7 +99,10 @@ impl Stem {
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub struct StemState {
     pub stem: Stem,
+    /// Ganancia lineal en `[0, 4]`.
     pub gain: f32,
+    /// Intensidad normalizada en `[0, 1]`: escala la contribución de la banda.
+    pub intensity: f32,
     pub on: bool,
 }
 
@@ -97,6 +110,8 @@ pub struct StemState {
 #[derive(Clone)]
 pub struct StemBank {
     gains: [Arc<AtomicU32>; 4],
+    /// Segundo parámetro atómico (0..1), independiente de `gain`.
+    intensities: [Arc<AtomicU32>; 4],
     on: [Arc<AtomicU8>; 4],
     enabled: Arc<AtomicBool>,
     /// Tres memorias de paso bajo por canal (canal, etapa del cross-over).
@@ -107,6 +122,7 @@ impl Default for StemBank {
     fn default() -> Self {
         Self {
             gains: std::array::from_fn(|_| Arc::new(AtomicU32::new(1.0f32.to_bits()))),
+            intensities: std::array::from_fn(|_| Arc::new(AtomicU32::new(1.0f32.to_bits()))),
             on: std::array::from_fn(|_| Arc::new(AtomicU8::new(1))),
             enabled: Arc::new(AtomicBool::new(false)),
             lp: std::array::from_fn(|_| std::array::from_fn(|_| Arc::new(AtomicU32::new(0)))),
@@ -115,21 +131,39 @@ impl Default for StemBank {
 }
 
 impl StemBank {
-    /// Fija ganancia lineal y mute de un stem. Cualquier control activa el
-    /// banco; con los valores por defecto la señal no cambia.
+    /// Fija ganancia lineal y mute de un stem, con intensidad 1.0.
+    /// Cualquier control activa el banco; con los valores por defecto la señal
+    /// no cambia.
     pub fn set(&self, stem: Stem, gain: f32, on: bool) {
-        let value = if gain.is_finite() { gain.clamp(0.0, 4.0) } else { 1.0 };
-        self.gains[stem.index()].store(value.to_bits(), Ordering::SeqCst);
-        self.on[stem.index()].store(u8::from(on), Ordering::SeqCst);
+        self.set_with_intensity(stem, gain, 1.0, on);
+    }
+
+    /// Fija ganancia, intensidad y mute de un stem. Se usa `intensity` como
+    /// segundo parámetro atómico (no se reutiliza `gain`): la contribución de
+    /// cada banda es `band * gain * intensity`. `gain` admite `[0, 4]` y
+    /// `intensity` está limitado a `[0, 1]`.
+    pub fn set_with_intensity(&self, stem: Stem, gain: f32, intensity: f32, on: bool) {
+        let gain = if gain.is_finite() { gain.clamp(0.0, 4.0) } else { 1.0 };
+        let intensity = if intensity.is_finite() {
+            intensity.clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        let index = stem.index();
+        self.gains[index].store(gain.to_bits(), Ordering::SeqCst);
+        self.intensities[index].store(intensity.to_bits(), Ordering::SeqCst);
+        self.on[index].store(u8::from(on), Ordering::SeqCst);
         self.enabled.store(true, Ordering::Release);
     }
 
     /// Estado actual de un stem.
     pub fn get(&self, stem: Stem) -> StemState {
+        let index = stem.index();
         StemState {
             stem,
-            gain: f32::from_bits(self.gains[stem.index()].load(Ordering::SeqCst)),
-            on: self.on[stem.index()].load(Ordering::SeqCst) != 0,
+            gain: f32::from_bits(self.gains[index].load(Ordering::SeqCst)),
+            intensity: f32::from_bits(self.intensities[index].load(Ordering::SeqCst)),
+            on: self.on[index].load(Ordering::SeqCst) != 0,
         }
     }
 
@@ -191,7 +225,9 @@ impl StemBank {
         let mut mixed = 0.0f32;
         for (index, band) in bands.iter().enumerate() {
             if self.on[index].load(Ordering::Relaxed) != 0 {
-                mixed += band * f32::from_bits(self.gains[index].load(Ordering::Relaxed));
+                let gain = f32::from_bits(self.gains[index].load(Ordering::Relaxed));
+                let intensity = f32::from_bits(self.intensities[index].load(Ordering::Relaxed));
+                mixed += band * gain * intensity;
             }
         }
         mixed
@@ -360,14 +396,46 @@ mod tests {
     use super::*;
 
     #[test]
-    fn stem_parse_accepts_canonical_names_and_aliases() {
+    fn stem_parse_accepts_semantic_names_and_aliases() {
         assert_eq!(Stem::parse("bass").unwrap(), Stem::Bass);
-        assert_eq!(Stem::parse(" Low-Mid ").unwrap(), Stem::LowMid);
-        assert_eq!(Stem::parse("mid").unwrap(), Stem::LowMid);
-        assert_eq!(Stem::parse("high").unwrap(), Stem::High);
-        assert_eq!(Stem::parse("vocals").unwrap(), Stem::Air);
+        assert_eq!(Stem::parse("instruments").unwrap(), Stem::Instruments);
+        assert_eq!(Stem::parse("percussion").unwrap(), Stem::Percussion);
+        assert_eq!(Stem::parse("voice").unwrap(), Stem::Voice);
+        // Alias históricos y de la UI.
+        assert_eq!(Stem::parse(" Low-Mid ").unwrap(), Stem::Instruments);
+        assert_eq!(Stem::parse("mid").unwrap(), Stem::Instruments);
+        assert_eq!(Stem::parse("high").unwrap(), Stem::Percussion);
+        assert_eq!(Stem::parse("drums").unwrap(), Stem::Percussion);
+        assert_eq!(Stem::parse("air").unwrap(), Stem::Voice);
+        assert_eq!(Stem::parse("voz").unwrap(), Stem::Voice);
+        assert_eq!(Stem::parse("vo").unwrap(), Stem::Voice);
+        assert_eq!(Stem::parse("vocals").unwrap(), Stem::Voice);
         assert!(Stem::parse("sub-grave").is_err());
-        assert_eq!(Stem::Bass.band_label(), "<250Hz");
+
+        let names: Vec<&str> = Stem::ALL.iter().map(|stem| stem.as_str()).collect();
+        assert_eq!(names, vec!["bass", "instruments", "percussion", "voice"]);
+    }
+
+    #[test]
+    fn intensity_scales_the_band_contribution_without_changing_gain() {
+        let bank = StemBank::default();
+        bank.set_with_intensity(Stem::Bass, 1.0, 1.0, true);
+        let alphas = bank.alphas(48_000);
+        let mut full = 0.0;
+        let mut half = 0.0;
+        for _ in 0..256 {
+            full = bank.apply(0.5, 0, alphas);
+        }
+        bank.set_with_intensity(Stem::Bass, 1.0, 0.5, true);
+        for _ in 0..256 {
+            half = bank.apply(0.5, 0, alphas);
+        }
+        assert!((full - 0.5).abs() < 0.05, "intensidad 1 dejó {full}");
+        assert!((half - 0.25).abs() < 0.05, "intensidad 0.5 dejó {half}");
+        let state = bank.get(Stem::Bass);
+        assert_eq!(state.gain, 1.0, "el gain no se reutiliza como intensidad");
+        assert_eq!(state.intensity, 0.5);
+        assert_eq!(bank.get(Stem::Bass).stem.as_str(), "bass");
     }
 
     #[test]

@@ -15,8 +15,8 @@ Claude / IDE  ──────────────────────
 UI local / Flutter  ─────────────────────────────> juicy-api ──> juicy-bridge (Rust)
                                                      │           127.0.0.1:8787
                                                      └── suscripción persistente
-                                                         a state_changed y
-                                                         db_changed ──> /ws
+                                                         a state_changed, db_changed y
+                                                         vu_changed ──> /ws
 ```
 
 - `cmd/juicy-mcp-go`: servidor MCP stdio (`initialize`, `tools/list`,
@@ -26,12 +26,13 @@ UI local / Flutter  ────────────────────
   protocolo; los avisos van a `stderr`.
 - `cmd/juicy-api`: HTTP local y WebSocket. `GET /status` y `POST /command`
   usan una conexión TCP por petición; una conexión separada y permanente
-  recibe los pushes `state_changed` y `db_changed` y los difunde a los
-  clientes `/ws` (el daemon no envía el push al cliente que originó el
-  cambio, por eso se necesita esa conexión aparte).
+  recibe los pushes `state_changed`, `db_changed` y `vu_changed` y los
+  difunde a los clientes `/ws` (el daemon no envía el push al cliente que
+  originó el cambio, por eso se necesita esa conexión aparte).
 - `internal/bridge`: cliente del protocolo del daemon con timeout de 2 s.
-  `ListenEvents` acepta ambos nombres de push; `ListenPushes` conserva la
-  interfaz antigua (solo `state_changed`).
+  `ListenEvents` acepta los tres nombres de push; `ListenPushes` conserva la
+  interfaz antigua (solo `state_changed`). También proyecta `get_analysis` y
+  el VU del `status` para las tools/endpoints de M5.
 - `internal/mcp`: catálogo de tools, validación y despacho JSON-RPC.
 - `internal/api`: endpoints, CORS local y hub WebSocket.
 - `internal/ws`: handshake y frames RFC 6455 mínimos, sin dependencias.
@@ -46,7 +47,8 @@ tokens ni secretos en los logs: el API no imprime cuerpos de petición ni el
 contenido de los pushes, y el MCP no imprime argumentos. El servidor HTTP
 tiene `ReadHeaderTimeout` (5 s), `ReadTimeout` (15 s), `WriteTimeout` (30 s) e
 `IdleTimeout` (60 s); las llamadas al daemon usan un timeout de 2 s. Los
-cuerpos de `POST` están limitados a 1 MiB y el parámetro `filter` a 4 KiB.
+cuerpos de `POST` están limitados a 1 MiB; `filter`, `q` y `path`/`folder` de
+las consultas están limitados a 4 KiB.
 El gateway no escribe archivos: toda persistencia la hace el daemon por TCP.
 
 ## Flags compartidos
@@ -80,7 +82,11 @@ Ejemplo MCP (una línea por mensaje en stdin):
 {"jsonrpc":"2.0","id":2,"method":"tools/list"}
 {"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"juicy.status","arguments":{}}}
 {"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"juicy.db.query","arguments":{"filters":{"artist":"Ada"}}}}
-{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"juicy.stems.set","arguments":{"deck":1,"stem":"vocals","gain":1.2,"on":true}}}
+{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"juicy.stems.set","arguments":{"deck":1,"stem":"voice","gain":1.2,"intensity":0.6,"on":true}}}
+{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"juicy.analysis.key","arguments":{"path":"/music/a.wav"}}}
+{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"juicy.deck.vu","arguments":{"deck":1}}}
+{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"juicy.library.search","arguments":{"query":"Ada","folder_path":"/music","limit":10}}}
+{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"juicy.db.import_mix","arguments":{"path":"projects/demo.mix"}}}
 ```
 
 Ejemplo API:
@@ -96,9 +102,13 @@ curl -s -X POST http://127.0.0.1:8080/db/import \
   -H 'Content-Type: application/json' -d '{"path":"/music","recursive":true}'
 curl -s http://127.0.0.1:8080/db/stats
 curl -s 'http://127.0.0.1:8080/stems?deck=1'
+curl -sG http://127.0.0.1:8080/library/search --data-urlencode 'q=Ada' --data-urlencode 'folder=/music'
+curl -sG http://127.0.0.1:8080/analysis --data-urlencode 'path=/music/a.wav'
+curl -s 'http://127.0.0.1:8080/vu?deck=1'
 # WebSocket: ws://127.0.0.1:8080/ws
 #   {"event":"state_changed","state":{...}}
 #   {"event":"db_changed","db":{...}}
+#   {"event":"vu_changed","deck":1,"vu":[...]}
 ```
 
 ## Endpoints HTTP
@@ -109,18 +119,22 @@ curl -s 'http://127.0.0.1:8080/stems?deck=1'
 | `GET /status` | `status` | Snapshot del daemon |
 | `POST /command` | método arbitrario | `{"method":"...","params":{...}}`, cuerpo ≤ 1 MiB |
 | `GET /db/tracks?filter=...` | `db_query` | `filter` es un objeto JSON url-codificado; si es texto se envía como `{"search":"..."}`; sin filtro, `{}` |
+| `GET /library/search?q=...&folder=...` | `db_query` | `q` requerido → `filters.search`; `folder` opcional → `filters.folder_path`; devuelve `{tracks,count}` |
 | `POST /db/import` | `db_import_folder` | JSON con `path` requerido y opciones extra (p. ej. `recursive`) |
 | `GET /db/stats` | `db_stats` | Sin parámetros |
 | `GET /stems?deck=1\|2` | `stems_get` | `deck` requerido, 1 o 2 |
-| `GET /ws` | pushes | Reenvía `state_changed` y `db_changed` tal cual |
+| `GET /analysis?path=...` | `get_analysis` | `path` requerido; devuelve solo `{key,estimated_bpm,energy}` |
+| `GET /vu?deck=1\|2` | `status` | `deck` requerido, 1 o 2; devuelve `{deck,vu:[f32;2]}` (502 si el snapshot no trae `vu`) |
+| `GET /ws` | pushes | Reenvía `state_changed`, `db_changed` y `vu_changed` tal cual |
 
 Los errores de transporte o del daemon se devuelven con `502` y un cuerpo
 `{"ok":false,"error":"..."}`; los errores de validación, con `400`.
 
-## Tools MCP expuestas (38)
+## Tools MCP expuestas (42)
 
-Todas traducen a métodos del daemon y reenvían los argumentos tal cual;
-cuando el daemon falla o no responde, `tools/call` devuelve `isError: true`.
+Traducen a métodos del daemon y reenvían los argumentos tal cual, salvo
+`juicy.ai.complete` (resuelve en local) y las proyecciones de M5. Cuando el
+daemon falla o no responde, `tools/call` devuelve `isError: true`.
 
 | Tool MCP | Método del daemon |
 | --- | --- |
@@ -131,19 +145,23 @@ cuando el daemon falla o no responde, `tools/call` devuelve `isError: true`.
 | `juicy.deck.set_gain` / `juicy.deck.set_volume` | `set_gain` / `set_volume` |
 | `juicy.deck.set_eq` | `set_eq` |
 | `juicy.deck.cue` / `juicy.deck.sync` | `cue` / `sync` |
+| `juicy.deck.vu` | `status` (proyecta el VU del deck) |
 | `juicy.mixer.set_crossfader` | `set_crossfader` |
 | `juicy.hotcue` / `juicy.hotcue.clear` | `hotcue` / `hotcue_clear` |
 | `juicy.loop` / `juicy.loop.exit` / `juicy.loop.reloop` | `loop` / `loop_exit` / `reloop` |
 | `juicy.effect` / `juicy.effect.clear` | `set_effect` / `clear_effect` |
 | `juicy.record.start` / `juicy.record.stop` | `record_start` / `record_stop` |
 | `juicy.analysis.get` | `get_analysis` |
+| `juicy.analysis.key` | `get_analysis` (proyecta `{key,estimated_bpm,energy}`) |
 | `juicy.library.scan` / `juicy.library.load` | `library_scan` / `library_load` |
+| `juicy.library.search` | `db_query` (proyecta `{tracks,count}`) |
 | `juicy.project.open` | `project_open` |
 | `juicy.project.save` | **compuesto**: `project_open` + `settings_set` |
 | `juicy.youtube.import` | `youtube_import` |
 | `juicy.settings.get` / `juicy.settings.set` | `settings_get` / `settings_set` |
 | `juicy.ai.complete` | local (mock, sin daemon, igual que el MCP de Rust) |
 | `juicy.db.import_folder` | `db_import_folder` |
+| `juicy.db.import_mix` | `db_import_mix` |
 | `juicy.db.query` | `db_query` |
 | `juicy.db.playlist.create` | `db_playlist_create` |
 | `juicy.db.playlist.add` | `db_playlist_add` |
@@ -192,6 +210,24 @@ Los métodos nuevos del daemon se pueden invocar también desde
 `POST /command` aunque el daemon que esté corriendo todavía no los implemente:
 en ese caso responde `ok:false` con el error del daemon (en MCP, `isError:true`).
 
+### Contrato de las tools nuevas (M5)
+
+| Tool | Argumentos | Resultado |
+| --- | --- | --- |
+| `juicy.analysis.key` | `path` (cadena no vacía) | `{key,estimated_bpm,energy}` de `get_analysis`; campos ausentes → `null` |
+| `juicy.deck.vu` | `deck` (1-2) | `{deck,vu:[f32;2]}` leído de `status`; error si no hay `vu` para ese deck |
+| `juicy.db.import_mix` | `path` (cadena no vacía) | Resultado de `db_import_mix` |
+| `juicy.library.search` | `query` (cadena no vacía); `folder_path` y `limit` opcionales | `{tracks,count}` de `db_query` con `filters:{search:query,folder_path}`; `limit` se envía como parámetro superior |
+
+`juicy.stems.set` acepta además los nombres semánticos
+`voice|bass|instruments|percussion` y el campo `intensity`, que se reenvían al
+daemon tal cual (sin normalizarlos ni limitar su rango). Las tools de M5 se
+corresponden con los endpoints `/analysis`, `/vu` y `/library/search`, que
+aplican las mismas validaciones, los mismos límites de longitud y el mismo
+CORS localhost que el resto de la API. Los eventos `vu_changed` del daemon se
+reenvían por `/ws` sin reconstruirlos, igual que `state_changed` y
+`db_changed`.
+
 ## Verificación
 
 ```bash
@@ -202,6 +238,7 @@ go test -race ./...
 ```
 
 Las pruebas usan un daemon TCP falso (`internal/testutil`) en `127.0.0.1` con
-puerto efímero: comprueban el reenvío de cada tool y endpoint, la composición
-de `juicy.project.save`, los errores `isError:true`/`502`, CORS localhost y
-los pushes `state_changed` y `db_changed` por WebSocket.
+puerto efímero: comprueban el reenvío de cada tool y endpoint (incluidas las
+cuatro tools y tres endpoints nuevos de M5), la composición de `juicy.project.save`,
+los errores `isError:true`/`502`, CORS localhost y los pushes
+`state_changed`, `db_changed` y `vu_changed` por WebSocket.

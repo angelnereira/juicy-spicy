@@ -4,6 +4,7 @@ import 'dart:math' as math;
 import 'package:flutter/material.dart';
 
 import '../../services/bridge.dart';
+import 'analog_knob.dart';
 
 /// Ids de los dos decks de la mesa. El snapshot del daemon puede traer más;
 /// la UI renderiza todos los que vengan y garantiza estos dos como mínimo.
@@ -27,6 +28,8 @@ class LibraryTrack {
     this.releaseDate = '',
     this.rating = 0,
     this.path,
+    this.lyrics = '',
+    this.tags = '',
   });
 
   final String title;
@@ -44,6 +47,26 @@ class LibraryTrack {
 
   /// Ruta local que envía `library_load` / `db_track_update`.
   final String? path;
+
+  /// Letra de la canción y etiquetas/metadatos libres publicados por `db_query`.
+  final String lyrics;
+  final String tags;
+
+  /// Texto buscable completo: metadatos, etiquetas, letra y ruta.
+  String get searchBlob => <String>[
+    title,
+    artist,
+    album,
+    key ?? '',
+    duration,
+    year?.toString() ?? '',
+    dateAdded,
+    releaseDate,
+    rating.toString(),
+    lyrics,
+    tags,
+    path ?? '',
+  ].join(' ').toLowerCase();
 
   /// `db_query` publica `duration_secs`; la tabla muestra `m:ss`.
   static String formatSeconds(Object? value) {
@@ -83,6 +106,18 @@ class LibraryTrack {
       String text => int.tryParse(text) ?? 0,
       _ => 0,
     };
+    // Cualquier etiqueta/metadato adicional entra en la búsqueda; la letra
+    // viaja en `lyrics` / `lyric` / `comments`.
+    final rawTags =
+        map['tags'] ??
+        map['genre'] ??
+        map['label'] ??
+        map['comment'] ??
+        map['extra_json'] ??
+        '';
+    final tags = rawTags is List ? rawTags.join(' ') : rawTags.toString();
+    final lyrics =
+        (map['lyrics'] ?? map['lyric'] ?? map['comments'] ?? '').toString();
     return LibraryTrack(
       title: title,
       artist: artist,
@@ -99,6 +134,8 @@ class LibraryTrack {
       releaseDate: (map['release_date'] ?? map['release'] ?? '').toString(),
       rating: rating,
       path: map['path']?.toString(),
+      lyrics: lyrics,
+      tags: tags,
     );
   }
 }
@@ -510,7 +547,7 @@ class DeckPanel extends StatelessWidget {
     return Card(
       clipBehavior: Clip.antiAlias,
       child: Padding(
-        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
+        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           mainAxisSize: MainAxisSize.min,
@@ -554,7 +591,7 @@ class DeckPanel extends StatelessWidget {
                   id: id,
                   playing: playing,
                   onTap: onPlay,
-                  dimension: 56,
+                  dimension: 44,
                 ),
                 const SizedBox(width: 8),
                 Expanded(
@@ -593,7 +630,7 @@ class DeckPanel extends StatelessWidget {
                         label: 'deck-$id-rate',
                         container: true,
                         child: SizedBox(
-                          height: 26,
+                          height: 18,
                           child: Slider(
                             key: Key('bpm-slider-$id'),
                             value: bpm.clamp(60.0, 200.0),
@@ -626,6 +663,11 @@ class DeckPanel extends StatelessWidget {
                       label: Text(
                         playing ? 'PAUSE' : 'PLAY',
                         style: theme.textTheme.labelSmall,
+                      ),
+                      style: FilledButton.styleFrom(
+                        padding: EdgeInsets.zero,
+                        minimumSize: const Size(64, 24),
+                        tapTargetSize: MaterialTapTargetSize.shrinkWrap,
                       ),
                     ),
                   ),
@@ -674,7 +716,7 @@ class DeckPanel extends StatelessWidget {
                       button: true,
                       child: SizedBox(
                         width: 26,
-                        height: 24,
+                        height: 18,
                         child: OutlinedButton(
                           key: Key('hotcue-$id-$n'),
                           onPressed: () => onHotcue?.call(n),
@@ -690,7 +732,7 @@ class DeckPanel extends StatelessWidget {
                       button: true,
                       child: SizedBox(
                         width: 26,
-                        height: 24,
+                        height: 18,
                         child: OutlinedButton(
                           key: Key('loop-$id-$beats'),
                           onPressed: () => onLoop?.call(beats),
@@ -707,7 +749,7 @@ class DeckPanel extends StatelessWidget {
                     button: true,
                     child: SizedBox(
                       width: 26,
-                      height: 24,
+                      height: 18,
                       child: OutlinedButton(
                         key: Key('reloop-$id'),
                         onPressed: onReloop,
@@ -904,6 +946,7 @@ class MixerSection extends StatefulWidget {
     required this.onChannel,
     required this.onEq,
     this.onGain,
+    this.onFilter,
     this.onOutput,
     this.onFxSelect,
     this.compact = false,
@@ -916,6 +959,9 @@ class MixerSection extends StatefulWidget {
 
   /// Callbacks opcionales de los controles añadidos.
   final void Function(int deck, double value)? onGain;
+
+  /// Cutoff de filtro del canal: `set_effect {unit, effect, on, value}`.
+  final void Function(int deck, double value)? onFilter;
   final void Function(String output, bool on)? onOutput;
   final void Function(int deck, int unit)? onFxSelect;
 
@@ -935,10 +981,59 @@ class _MixerSectionState extends State<MixerSection> {
   final Map<int, double> _channels = <int, double>{1: 0.8, 2: 0.8};
   final Map<int, double> _gains = <int, double>{1: 0.5, 2: 0.5};
   final Map<String, double> _eq = <String, double>{};
+  final Map<int, double> _filters = <int, double>{};
   final Set<String> _enabledOutputs = <String>{'MAIN'};
   final Map<int, int> _fxSelection = <int, int>{1: 1, 2: 1};
 
   double _eqValue(int deck, String band) => _eq['$deck-$band'] ?? 0.5;
+
+  double _filterValue(int deck) => _filters[deck] ?? 0.5;
+
+  /// Perilla con la etiqueta/Key nueva (`knob-N-*`) y, cuando existía, la
+  /// etiqueta/Key previa (`deck-N-gain`, `deck-N-eq-hi`, ...). Así se conserva
+  /// la accesibilidad anterior sin renunciar a los identificadores nuevos.
+  Widget _channelKnob(
+    BuildContext context, {
+    required int deck,
+    required String band,
+    required double value,
+    required double dimension,
+    required ValueChanged<double> onChanged,
+    required ValueChanged<double> onCommit,
+    String? caption,
+    String? legacyLabel,
+    Key? legacyKey,
+  }) {
+    final label = 'knob-$deck-$band';
+    Widget body = AnalogKnob(
+      key: Key(label),
+      semanticsLabel: label,
+      value: value,
+      dimension: dimension,
+      onChanged: onChanged,
+      onChangeEnd: onCommit,
+    );
+    if (legacyLabel != null) {
+      body = Semantics(
+        label: legacyLabel,
+        container: true,
+        // Sin esto el label heredado se fusiona con el del knob y ninguna de
+        // las dos etiquetas coincide exactamente en el árbol semántico.
+        explicitChildNodes: true,
+        child: legacyKey == null ? body : KeyedSubtree(key: legacyKey, child: body),
+      );
+    } else if (legacyKey != null) {
+      body = KeyedSubtree(key: legacyKey, child: body);
+    }
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        body,
+        if (caption != null)
+          Text(caption, style: Theme.of(context).textTheme.labelSmall),
+      ],
+    );
+  }
 
   Widget _channelStrip(int deck) {
     final theme = Theme.of(context);
@@ -949,32 +1044,54 @@ class _MixerSectionState extends State<MixerSection> {
         children: [
           Text('CH $deck', style: theme.textTheme.titleSmall),
           const SizedBox(height: 4),
-          Semantics(
-            label: 'deck-$deck-gain',
-            container: true,
-            child: Slider(
-              key: Key('deck-$deck-gain'),
-              value: _gains[deck] ?? 0.5,
-              onChanged: (value) => setState(() => _gains[deck] = value),
-              onChangeEnd: (value) => widget.onGain?.call(deck, value),
-            ),
-          ),
-          Text('GAIN', style: theme.textTheme.labelSmall),
-          for (final band in _bands)
-            Semantics(
-              label: 'deck-$deck-eq-$band',
-              container: true,
-              child: Slider(
-                key: Key('deck-$deck-eq-$band'),
-                value: _eqValue(deck, band),
-                onChanged: (value) =>
-                    setState(() => _eq['$deck-$band'] = value),
-                // La clave semántica conserva `hi`; el protocolo Rust espera
-                // `high` (EqBand::parse acepta low|mid|high).
-                onChangeEnd: (value) =>
-                    widget.onEq(deck, band == 'hi' ? 'high' : band, value),
+          // Wrap evita desbordamiento en la vista 4 DECKS (canales estrechos).
+          Wrap(
+            spacing: 4,
+            runSpacing: 4,
+            alignment: WrapAlignment.spaceEvenly,
+            children: [
+              _channelKnob(
+                context,
+                deck: deck,
+                band: 'gain',
+                caption: 'GAIN',
+                value: _gains[deck] ?? 0.5,
+                dimension: 40,
+                legacyLabel: 'deck-$deck-gain',
+                legacyKey: Key('deck-$deck-gain'),
+                onChanged: (value) => setState(() => _gains[deck] = value),
+                onCommit: (value) => widget.onGain?.call(deck, value),
               ),
-            ),
+              for (final band in _bands)
+                _channelKnob(
+                  context,
+                  deck: deck,
+                  band: band == 'hi' ? 'high' : band,
+                  caption: band.toUpperCase(),
+                  value: _eqValue(deck, band),
+                  dimension: 40,
+                  legacyLabel: 'deck-$deck-eq-$band',
+                  legacyKey: Key('deck-$deck-eq-$band'),
+                  onChanged: (value) =>
+                      setState(() => _eq['$deck-$band'] = value),
+                  // La clave semántica conserva `hi`; el protocolo Rust espera
+                  // `high` (EqBand::parse acepta low|mid|high).
+                  onCommit: (value) =>
+                      widget.onEq(deck, band == 'hi' ? 'high' : band, value),
+                ),
+              _channelKnob(
+                context,
+                deck: deck,
+                band: 'filter',
+                caption: 'FILTER',
+                value: _filterValue(deck),
+                dimension: 40,
+                onChanged: (value) => setState(() => _filters[deck] = value),
+                onCommit: (value) => widget.onFilter?.call(deck, value),
+              ),
+            ],
+          ),
+          const SizedBox(height: 4),
           Semantics(
             label: 'deck-$deck-fader',
             container: true,
@@ -1097,7 +1214,7 @@ class _MixerSectionState extends State<MixerSection> {
       child: Card(
         key: const Key('mixer-section'),
         child: Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+          padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.stretch,
             mainAxisSize: MainAxisSize.min,
@@ -1120,34 +1237,71 @@ class _MixerSectionState extends State<MixerSection> {
                         mainAxisSize: MainAxisSize.min,
                         children: [
                           Text('CH $deck', style: theme.textTheme.labelSmall),
+                          const SizedBox(height: 2),
                           Row(
+                            crossAxisAlignment: CrossAxisAlignment.center,
                             children: [
-                              for (final band in _bands)
-                                Expanded(
-                                  child: compactSlider(
-                                    key: Key('deck-$deck-eq-$band'),
-                                    label: 'deck-$deck-eq-$band',
-                                    value: _eqValue(deck, band),
-                                    onChanged: (value) => setState(
-                                      () => _eq['$deck-$band'] = value,
-                                    ),
-                                    onChangeEnd: (value) => widget.onEq(
-                                      deck,
-                                      band == 'hi' ? 'high' : band,
-                                      value,
-                                    ),
+                              _channelKnob(
+                                context,
+                                deck: deck,
+                                band: 'gain',
+                                caption: 'GAIN',
+                                value: _gains[deck] ?? 0.5,
+                                dimension: 28,
+                                legacyLabel: 'deck-$deck-gain',
+                                legacyKey: Key('deck-$deck-gain'),
+                                onChanged: (value) =>
+                                    setState(() => _gains[deck] = value),
+                                onCommit: (value) =>
+                                    widget.onGain?.call(deck, value),
+                              ),
+                              for (final band in _bands) ...[
+                                const SizedBox(width: 2),
+                                _channelKnob(
+                                  context,
+                                  deck: deck,
+                                  band: band == 'hi' ? 'high' : band,
+                                  caption: band.toUpperCase(),
+                                  value: _eqValue(deck, band),
+                                  dimension: 28,
+                                  legacyLabel: 'deck-$deck-eq-$band',
+                                  legacyKey: Key('deck-$deck-eq-$band'),
+                                  onChanged: (value) => setState(
+                                    () => _eq['$deck-$band'] = value,
+                                  ),
+                                  onCommit: (value) => widget.onEq(
+                                    deck,
+                                    band == 'hi' ? 'high' : band,
+                                    value,
                                   ),
                                 ),
+                              ],
+                              const SizedBox(width: 2),
+                              _channelKnob(
+                                context,
+                                deck: deck,
+                                band: 'filter',
+                                caption: 'FILT',
+                                value: _filterValue(deck),
+                                dimension: 28,
+                                onChanged: (value) =>
+                                    setState(() => _filters[deck] = value),
+                                onCommit: (value) =>
+                                    widget.onFilter?.call(deck, value),
+                              ),
+                              const SizedBox(width: 6),
+                              Expanded(
+                                child: compactSlider(
+                                  key: Key('deck-$deck-fader'),
+                                  label: 'deck-$deck-fader',
+                                  value: _channels[deck] ?? 0.8,
+                                  onChanged: (value) =>
+                                      setState(() => _channels[deck] = value),
+                                  onChangeEnd: (value) =>
+                                      widget.onChannel(deck, value),
+                                ),
+                              ),
                             ],
-                          ),
-                          compactSlider(
-                            key: Key('deck-$deck-fader'),
-                            label: 'deck-$deck-fader',
-                            value: _channels[deck] ?? 0.8,
-                            onChanged: (value) =>
-                                setState(() => _channels[deck] = value),
-                            onChangeEnd: (value) =>
-                                widget.onChannel(deck, value),
                           ),
                         ],
                       ),
@@ -1305,7 +1459,29 @@ class _LibraryPanelState extends State<LibraryPanel> {
   bool _sortAscending = true;
   String? _notice;
   List<LibraryTrack>? _remoteTracks;
+
+  /// Carpeta que el daemon no supo filtrar y que se aplica en local.
+  String? _degradedFolder;
   StreamSubscription<Map<String, dynamic>>? _dbSub;
+
+  /// Ruta de la carpeta seleccionada en el árbol; viaja en
+  /// `db_query.filters.folder_path`.
+  String? get _activeFolder {
+    final item = _selectedTree;
+    if (item == null) return null;
+    if (item == 'Tracks' || item == 'Computer') {
+      final path = _folderPath.text.trim();
+      return path.isEmpty ? null : path;
+    }
+    return '${LibraryPanel.defaultImportPath}/${item.toLowerCase().replaceAll(' ', '_')}';
+  }
+
+  bool _matchesFolder(LibraryTrack track) {
+    final folder = _degradedFolder;
+    if (folder == null || folder.isEmpty) return true;
+    final path = track.path ?? '';
+    return path.startsWith(folder) || path.contains(folder);
+  }
 
   @override
   void initState() {
@@ -1329,9 +1505,9 @@ class _LibraryPanelState extends State<LibraryPanel> {
     super.dispose();
   }
 
-  /// Convierte el `result` de `db_query` en filas. Un resultado sin lista de
-  /// pistas no reemplaza la biblioteca local (daemon anterior a `db_query`).
-  List<LibraryTrack> _parseResult(Object? result) {
+  /// Extrae la lista de pistas de un `result` de `db_query`, o `null` si el
+  /// daemon es anterior y no la publica (se conserva la biblioteca local).
+  static List? _rawTrackList(Object? result) {
     Object? raw = result;
     if (result is Map) {
       raw =
@@ -1340,7 +1516,13 @@ class _LibraryPanelState extends State<LibraryPanel> {
           result['files'] ??
           result['results'];
     }
-    if (raw is! List) return const <LibraryTrack>[];
+    return raw is List ? raw : null;
+  }
+
+  /// Convierte el `result` de `db_query` en filas.
+  List<LibraryTrack> _parseResult(Object? result) {
+    final raw = _rawTrackList(result);
+    if (raw == null) return const <LibraryTrack>[];
     final tracks = <LibraryTrack>[];
     for (final item in raw) {
       final track = LibraryTrack.fromJson(item);
@@ -1352,34 +1534,49 @@ class _LibraryPanelState extends State<LibraryPanel> {
   Future<void> _queryTracks() async {
     final bridge = widget.bridge;
     if (bridge == null) return;
+    final folder = _activeFolder;
     final filters = <String, dynamic>{'search': _search.text.trim()};
+    if (folder != null && folder.isNotEmpty) {
+      filters['folder_path'] = folder;
+    }
     // `TrackFilters` de Rust usa `order_by` / `desc`, no `sort` / `ascending`.
     final column = _sortColumn;
     if (column != null) {
       filters['order_by'] = _orderByFor(column);
       filters['desc'] = !_sortAscending;
     }
+
+    Future<Map<String, dynamic>> request(Map<String, dynamic> values) =>
+        bridge.send('db_query', <String, dynamic>{'filters': values});
+
     try {
-      final response = await bridge.send('db_query', <String, dynamic>{
-        'filters': filters,
-      });
+      final response = await request(filters);
       if (!mounted) return;
-      final result = response['result'];
-      Object? raw = result;
-      if (result is Map) {
-        raw =
-            result['tracks'] ??
-            result['items'] ??
-            result['files'] ??
-            result['results'];
-      }
-      if (raw is List) {
-        setState(() {
-          _remoteTracks = _parseResult(result);
-          _notice = null;
-        });
-      }
+      final raw = _rawTrackList(response['result']);
+      setState(() {
+        if (raw != null) _remoteTracks = _parseResult(response['result']);
+        _degradedFolder = null;
+        _notice = null;
+      });
     } catch (_) {
+      // Un daemon anterior puede rechazar `folder_path`: se reintenta sin ese
+      // filtro y la carpeta se aplica en local, sin excepción ni pérdida de filas.
+      if (filters.containsKey('folder_path')) {
+        final fallback = <String, dynamic>{...filters}..remove('folder_path');
+        try {
+          final response = await request(fallback);
+          if (!mounted) return;
+          final raw = _rawTrackList(response['result']);
+          setState(() {
+            if (raw != null) _remoteTracks = _parseResult(response['result']);
+            _degradedFolder = folder;
+            _notice = 'Filtro de carpeta aplicado localmente.';
+          });
+          return;
+        } catch (_) {
+          // Sin db_query utilizable se conserva la biblioteca local.
+        }
+      }
       if (!mounted) return;
       setState(
         () =>
@@ -1497,13 +1694,17 @@ class _LibraryPanelState extends State<LibraryPanel> {
     final query = _search.text.trim().toLowerCase();
     final source = _remoteTracks ?? widget.tracks;
     final tracks = source
-        .where(
-          (track) =>
+        .where((track) {
+          if (!_matchesFolder(track)) return false;
+          if (query.isEmpty) return true;
+          // Cubre título, artista, álbum, año, key, duración, fechas,
+          // etiquetas, letra (`lyrics`) y cualquier metadato extra.
+          return track.searchBlob.contains(query) ||
               track.title.toLowerCase().contains(query) ||
               track.artist.toLowerCase().contains(query) ||
               track.album.toLowerCase().contains(query) ||
-              (track.key ?? '').toLowerCase().contains(query),
-        )
+              (track.key ?? '').toLowerCase().contains(query);
+        })
         .toList();
     final column = _sortColumn;
     if (column == null) return tracks;
@@ -1561,8 +1762,12 @@ class _LibraryPanelState extends State<LibraryPanel> {
     final theme = Theme.of(context);
     return SizedBox(
       height: widget.compact ? 200 : 240,
-      child: ListView(
-        children: [
+      // Column dentro de scroll: las doce entradas del árbol siempre están
+      // en el árbol de widgets (y accesibles para los tests/AT-SPI).
+      child: SingleChildScrollView(
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
           Semantics(
             label: 'folder-import',
             button: true,
@@ -1613,12 +1818,16 @@ class _LibraryPanelState extends State<LibraryPanel> {
                 selectedTileColor: colors.primaryContainer,
                 leading: const Icon(Icons.chevron_right),
                 title: Text(item, style: theme.textTheme.bodySmall),
-                onTap: () => setState(() => _selectedTree = item),
+                onTap: () {
+                  setState(() => _selectedTree = item);
+                  unawaited(_queryTracks());
+                },
               ),
             ),
         ],
       ),
-    );
+    ),
+  );
   }
 
   Widget _searchField() {
@@ -1637,11 +1846,11 @@ class _LibraryPanelState extends State<LibraryPanel> {
             widget.onSearchChanged?.call(value);
             unawaited(_queryTracks());
           },
-          decoration: InputDecoration(
-            labelText: 'Search...',
-            border: const OutlineInputBorder(),
-            isDense: widget.compact,
-            prefixIcon: const Icon(Icons.search),
+          decoration: const InputDecoration(
+            labelText: 'Buscar: título, artista, etiquetas o letra…',
+            border: OutlineInputBorder(),
+            isDense: false,
+            prefixIcon: Icon(Icons.search),
           ),
         ),
       ),
@@ -1716,7 +1925,8 @@ class _LibraryPanelState extends State<LibraryPanel> {
                 ),
                 const Divider(),
                 SizedBox(
-                  height: widget.compact ? 112 : 240,
+                  // En PC la tabla recibe espacio de sobra (>= 180 lógicos).
+                  height: widget.compact ? 184 : 240,
                   child: Semantics(
                     label: 'library-table',
                     container: true,
@@ -1835,11 +2045,44 @@ class _LibraryPanelState extends State<LibraryPanel> {
     return LayoutBuilder(
       builder: (context, constraints) {
         final narrow = constraints.maxWidth < 640;
+        final folder = _activeFolder;
         final searchAndTable = Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
             _searchField(),
-            const SizedBox(height: 8),
+            const SizedBox(height: 6),
+            Row(
+              children: [
+                Semantics(
+                  label: 'library-result-count',
+                  container: true,
+                  child: Text(
+                    '${_visibleTracks.length} resultados',
+                    key: const Key('library-result-count'),
+                    style: theme.textTheme.labelSmall,
+                  ),
+                ),
+                const Spacer(),
+                if (folder != null)
+                  Flexible(
+                    child: Semantics(
+                      label: 'library-folder-chip',
+                      container: true,
+                      child: Chip(
+                        key: const Key('library-folder-chip'),
+                        visualDensity: VisualDensity.compact,
+                        avatar: const Icon(Icons.folder_outlined, size: 14),
+                        label: Text(
+                          folder,
+                          overflow: TextOverflow.ellipsis,
+                          maxLines: 1,
+                        ),
+                      ),
+                    ),
+                  ),
+              ],
+            ),
+            const SizedBox(height: 6),
             _table(context),
           ],
         );

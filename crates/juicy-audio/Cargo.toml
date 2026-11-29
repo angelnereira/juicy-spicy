@@ -15,13 +15,19 @@ hound = "3.5.1"
 # hay que pedirlos explícitamente, junto con el contenedor/códec de cada
 # extensión que expone `SUPPORTED_EXTENSIONS`.
 symphonia = { version = "0.6.1", default-features = false, features = [
-    "mp3",     # MP3/MPA
-    "wav",     # contenedor RIFF/WAV
-    "pcm",     # PCM interior de los WAV
-    "flac",    # FLAC nativo
-    "ogg",     # contenedor Ogg
-    "vorbis",  # Vorbis dentro de Ogg
-    "isomp4",  # contenedor MP4/M4A
-    "aac",     # AAC-LC dentro de M4A
-    "alac",    # ALAC dentro de M4A
+    "mpa",      # MP1/MP2/MP3 (symphonia 0.6.1 no expone `wma`)
+    "wav",      # contenedor RIFF/WAV
+    "aiff",     # contenedor RIFF/AIFF
+    "pcm",      # PCM interior de WAV/AIFF
+    "flac",     # FLAC nativo
+    "ogg",      # contenedor Ogg
+    "vorbis",   # Vorbis dentro de Ogg
+    "isomp4",   # contenedor MP4/M4A
+    "aac",      # AAC-LC dentro de M4A
+    "alac",     # ALAC dentro de M4A
+    "all-meta", # ID3v1/v2 y APE para etiquetas
 ] }
+# Ogg Opus: symphonia 0.6.1 (última versión publicada) NO tiene feature
+# `opus`, así que el contenedor Ogg y los paquetes Opus se decodifican aquí
+# con libopus puro Rust. Sin binarios nativos ni servicios externos.
+unsafe-libopus = "0.2.0"

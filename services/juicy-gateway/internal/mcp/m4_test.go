@@ -89,8 +89,8 @@ func TestM4ToolsListed(t *testing.T) {
 	if got := byName["juicy.project.save"].Method(); got != "" {
 		t.Fatalf("juicy.project.save no debe inventar un método del daemon: %q", got)
 	}
-	if len(tools) != 38 {
-		t.Fatalf("catálogo inesperado: %d tools (esperadas 38)", len(tools))
+	if len(tools) != 42 {
+		t.Fatalf("catálogo inesperado: %d tools (esperadas 42)", len(tools))
 	}
 }
 

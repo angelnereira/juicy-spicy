@@ -20,6 +20,8 @@
 pub mod recorder;
 pub mod stems;
 
+mod opus;
+
 pub use recorder::{MasterRecorder, MAX_SLOTS, RING_FRAMES};
 pub use stems::{
     check_demucs, BandSeparator, DemucsSeparator, Stem, StemBank, StemSeparator, StemState,
@@ -42,9 +44,12 @@ use symphonia::core::formats::probe::Hint;
 use symphonia::core::io::{MediaSource, MediaSourceStream};
 use symphonia::core::meta::MetadataOptions;
 
-/// Extensiones que el decodificador acepta (en minúsculas). Coinciden con las
-/// que lista el escáner de biblioteca `juicy-library`.
-pub const SUPPORTED_EXTENSIONS: [&str; 5] = ["mp3", "wav", "flac", "ogg", "m4a"];
+/// Extensiones que el decodificador acepta (en minúsculas). `aiff` y `opus`
+/// se añaden aquí y en el escáner de `juicy-library`; AAC y ALAC se admiten
+/// como códecs dentro del contenedor `.m4a`.
+pub const SUPPORTED_EXTENSIONS: [&str; 7] = [
+    "mp3", "wav", "flac", "ogg", "opus", "m4a", "aiff",
+];
 
 /// Audio decodificado: muestras `f32` normalizadas en orden interleavado
 /// (canal 0, canal 1, ..., canal 0 del siguiente cuadro, ...).
@@ -65,6 +70,20 @@ impl AudioClip {
     /// extensión solo se usa como pista para el probador de Symphonia.
     pub fn from_path(path: impl AsRef<Path>) -> Result<Self, String> {
         let path = path.as_ref();
+        let mut probe = Vec::new();
+        File::open(path)
+            .map_err(|e| format!("no se pudo abrir el archivo {}: {e}", path.display()))?
+            .take(128)
+            .read_to_end(&mut probe)
+            .map_err(|e| format!("no se pudo leer el archivo {}: {e}", path.display()))?;
+        // Symphonia 0.6.1 no tiene códec Opus: se detecta por contenido, no
+        // solo por extensión, y se usa el decodificador propio.
+        if opus::is_ogg_opus(&probe) {
+            let bytes = std::fs::read(path)
+                .map_err(|e| format!("no se pudo leer el archivo {}: {e}", path.display()))?;
+            return opus::decode(&bytes)
+                .map_err(|e| format!("{}: {e}", path.display()));
+        }
         let file = File::open(path)
             .map_err(|e| format!("no se pudo abrir el archivo {}: {e}", path.display()))?;
         let mut hint = Hint::new();
@@ -82,6 +101,9 @@ impl AudioClip {
         reader
             .read_to_end(&mut bytes)
             .map_err(|e| format!("no se pudo leer el audio: {e}"))?;
+        if opus::is_ogg_opus(&bytes) {
+            return opus::decode(&bytes);
+        }
         Self::decode(Box::new(Cursor::new(bytes)), Hint::new(), "audio en memoria")
     }
 
@@ -229,8 +251,17 @@ struct Playback {
     loop_on: Arc<AtomicBool>,
     loop_start: Arc<AtomicUsize>,
     loop_end: Arc<AtomicUsize>,
+    /// Nivel RMS de la salida por canal, en bits de `f32` (VU real).
+    rms_bits: [Arc<AtomicU32>; 2],
     stems: StemBank,
     recorder_ref: Arc<Mutex<Option<(Arc<MasterRecorder>, usize)>>>,
+}
+
+/// Publica un valor RMS en el atómico compartido del canal. `Relaxed` es
+/// suficiente: el VU es telemetría y nunca ordena acceso a otros datos.
+fn store_rms(pb: &Playback, channel: usize, value: f32) {
+    let value = if value.is_finite() { value.max(0.0) } else { 0.0 };
+    pb.rms_bits[channel].store(value.to_bits(), Ordering::Relaxed);
 }
 
 /// Llena `data` con el clip en bucle. Sin cerrojos; solo atómicos.
@@ -244,12 +275,18 @@ where
     }
     let Some(pb) = playback else { return };
     if !pb.playing.load(Ordering::Relaxed) {
+        // Salida en silencio: el VU debe caer a cero, no conservar el nivel
+        // anterior (no se deriva del BPM ni de ningún otro estado).
+        store_rms(pb, 0, 0.0);
+        store_rms(pb, 1, 0.0);
         return;
     }
     let clip = &pb.clip;
     let clip_channels = clip.channels.max(1) as usize;
     let frames = clip.frames();
     if frames == 0 || channels == 0 || clip.sample_rate == 0 || sample_rate == 0 {
+        store_rms(pb, 0, 0.0);
+        store_rms(pb, 1, 0.0);
         return;
     }
     let gain = f32::from_bits(pb.gain_bits.load(Ordering::Relaxed))
@@ -264,6 +301,10 @@ where
     let alpha = f32::from_bits(pb.filter.alpha_bits.load(Ordering::Relaxed));
     // Coeficientes del cross-over de stems: una vez por callback, no por muestra.
     let stem_alphas = pb.stems.alphas(sample_rate);
+    // Acumuladores del VU: energía de la señal efectivamente escrita en cada
+    // canal de salida. Se publica al final del callback, sin cerrojos.
+    let mut vu_sum = [0.0f64; 2];
+    let mut vu_count = [0usize; 2];
 
     for frame in data.chunks_mut(channels) {
         let position = (cursor as f64 * ratio) % frames as f64;
@@ -296,11 +337,19 @@ where
             value *= gain;
             if channel < 2 {
                 master[channel] = value;
+                let squared = f64::from(value) * f64::from(value);
+                if squared.is_finite() {
+                    vu_sum[channel] += squared;
+                    vu_count[channel] += 1;
+                }
             }
             *out = S::from_sample(value);
         }
         if channels == 1 {
+            // En mono el mismo nivel alimenta ambos canales del VU.
             master[1] = master[0];
+            vu_sum[1] = vu_sum[0];
+            vu_count[1] = vu_count[0];
         }
         // try_lock: el callback nunca bloquea; si el productor está cambiando
         // el destino en este instante, ese cuadro simplemente no se graba.
@@ -315,6 +364,14 @@ where
         }
     }
     pb.cursor.store(cursor, Ordering::Relaxed);
+    for channel in 0..2 {
+        let rms = if vu_count[channel] > 0 {
+            (vu_sum[channel] / vu_count[channel] as f64).sqrt() as f32
+        } else {
+            0.0
+        };
+        store_rms(pb, channel, rms);
+    }
 }
 
 fn err_callback(error: cpal::StreamError) {
@@ -345,6 +402,8 @@ pub struct CpalBackend {
     loop_on: Arc<AtomicBool>,
     loop_start: Arc<AtomicUsize>,
     loop_end: Arc<AtomicUsize>,
+    /// Nivel RMS por canal escrito por el callback (bits de `f32`).
+    rms_bits: [Arc<AtomicU32>; 2],
     stems: StemBank,
     recorder_ref: Arc<Mutex<Option<(Arc<MasterRecorder>, usize)>>>,
 }
@@ -373,6 +432,7 @@ impl CpalBackend {
             loop_on: Arc::new(AtomicBool::new(false)),
             loop_start: Arc::new(AtomicUsize::new(0)),
             loop_end: Arc::new(AtomicUsize::new(0)),
+            rms_bits: std::array::from_fn(|_| Arc::new(AtomicU32::new(0.0f32.to_bits()))),
             stems: StemBank::default(),
             recorder_ref: Arc::new(Mutex::new(None)),
         }
@@ -389,6 +449,7 @@ impl CpalBackend {
             loop_on: Arc::clone(&self.loop_on),
             loop_start: Arc::clone(&self.loop_start),
             loop_end: Arc::clone(&self.loop_end),
+            rms_bits: self.rms_bits.clone(),
             stems: self.stems.clone(),
             recorder_ref: Arc::clone(&self.recorder_ref),
         })
@@ -514,6 +575,16 @@ impl CpalBackend {
         self.cursor.load(Ordering::SeqCst)
     }
 
+    /// Nivel RMS real de la salida por canal (`[izquierdo, derecho]`), medido
+    /// por el callback de CPAL sobre las muestras efectivamente enviadas al
+    /// dispositivo. No se deriva del BPM ni de otro estado del deck.
+    pub fn rms(&self) -> [f32; 2] {
+        std::array::from_fn(|channel| {
+            let value = f32::from_bits(self.rms_bits[channel].load(Ordering::Relaxed));
+            if value.is_finite() { value.max(0.0) } else { 0.0 }
+        })
+    }
+
     /// Clip cargado, si lo hay.
     pub fn clip(&self) -> Option<&AudioClip> {
         self.clip.as_deref()
@@ -590,6 +661,11 @@ impl CpalBackend {
     /// los controles de uno no afectan a los demás.
     pub fn set_stem(&self, stem: Stem, gain: f32, on: bool) {
         self.stems.set(stem, gain, on);
+    }
+
+    /// Igual que [`CpalBackend::set_stem`] con intensidad explícita `[0, 1]`.
+    pub fn set_stem_with_intensity(&self, stem: Stem, gain: f32, intensity: f32, on: bool) {
+        self.stems.set_with_intensity(stem, gain, intensity, on);
     }
 
     /// Estados de los cuatro stems de este deck (en orden de banda).
@@ -707,9 +783,72 @@ mod tests {
             loop_on: Arc::new(AtomicBool::new(false)),
             loop_start: Arc::new(AtomicUsize::new(0)),
             loop_end: Arc::new(AtomicUsize::new(0)),
+            rms_bits: std::array::from_fn(|_| Arc::new(AtomicU32::new(0.0f32.to_bits()))),
             stems: StemBank::default(),
             recorder_ref: Arc::new(Mutex::new(None)),
         }
+    }
+
+    #[test]
+    fn callback_publishes_real_vu_from_a_synthetic_clip() {
+        let mut backend = CpalBackend::new();
+        // Clip sintético: izquierda a plena escala, derecha a media escala.
+        backend.load(AudioClip {
+            sample_rate: 44_100,
+            channels: 2,
+            samples: vec![1.0, 0.5, -1.0, -0.5],
+        })
+        .unwrap();
+        backend.set_gain(1.0);
+        assert_eq!(backend.rms(), [0.0, 0.0], "sin callback no hay nivel");
+
+        let pb = backend.playback_snapshot().unwrap();
+        pb.playing.store(true, Ordering::SeqCst);
+        let mut buffer = [0.0f32; 8]; // 4 cuadros estereo
+        fill(&mut buffer, &Some(pb), 2, 44_100);
+
+        let [left, right] = backend.rms();
+        assert!((left - 1.0).abs() < 1e-6, "RMS izquierdo: {left}");
+        assert!((right - 0.5).abs() < 1e-6, "RMS derecho: {right}");
+    }
+
+    #[test]
+    fn vu_tracks_the_gain_and_falls_to_zero_when_stopped() {
+        let mut backend = CpalBackend::new();
+        backend.load(AudioClip {
+            sample_rate: 44_100,
+            channels: 2,
+            samples: vec![1.0, 1.0],
+        })
+        .unwrap();
+        backend.set_gain(0.25);
+        let pb = backend.playback_snapshot().unwrap();
+        pb.playing.store(true, Ordering::SeqCst);
+        let mut buffer = [0.0f32; 4];
+        fill(&mut buffer, &Some(pb.clone()), 2, 44_100);
+        assert_eq!(backend.rms(), [0.25, 0.25], "el VU respeta la ganancia real");
+
+        pb.playing.store(false, Ordering::SeqCst);
+        fill(&mut buffer, &Some(pb), 2, 44_100);
+        assert_eq!(backend.rms(), [0.0, 0.0], "al parar, silencio y VU a cero");
+    }
+
+    #[test]
+    fn vu_is_independent_per_backend() {
+        let mut first = CpalBackend::new();
+        let mut second = CpalBackend::new();
+        let clip = AudioClip { sample_rate: 44_100, channels: 1, samples: vec![0.4; 8] };
+        first.load(clip.clone()).unwrap();
+        second.load(clip).unwrap();
+        first.set_gain(1.0);
+        second.set_gain(0.5);
+
+        let first_pb = first.playback_snapshot().unwrap();
+        first_pb.playing.store(true, Ordering::SeqCst);
+        let mut buffer = [0.0f32; 8];
+        fill(&mut buffer, &Some(first_pb), 1, 44_100);
+        assert!((first.rms()[0] - 0.4).abs() < 1e-6);
+        assert_eq!(second.rms(), [0.0, 0.0], "el otro deck no comparte VU");
     }
 
     #[test]
@@ -738,6 +877,13 @@ mod tests {
         for extension in SUPPORTED_EXTENSIONS {
             assert!(AudioClip::is_supported(format!("/tmp/demo.{extension}")));
             assert!(AudioClip::is_supported(format!("/tmp/DEMO.{}", extension.to_uppercase())));
+        }
+        // Formatos exigidos por el contrato M5 (comprobación explícita).
+        for extension in ["opus", "m4a", "ogg", "mp3", "wav", "flac", "aiff"] {
+            assert!(
+                AudioClip::is_supported(format!("/tmp/pista.{extension}")),
+                ".{extension} debe estar soportado"
+            );
         }
         assert!(!AudioClip::is_supported("/tmp/notas.txt"));
         assert!(!AudioClip::is_supported("/tmp/sin_extension"));

@@ -6,6 +6,7 @@ import '../../services/bridge.dart';
 import 'deck_widgets.dart';
 import 'stem_rack.dart';
 
+export 'analog_knob.dart' show AnalogKnob;
 export 'deck_widgets.dart'
     show DeckPanel, LibraryPanel, LibraryTrack, MixerSection, kMixerDeckIds;
 export 'stem_rack.dart' show StemRack, StemDefinition;
@@ -184,7 +185,7 @@ class _DeckPageState extends State<DeckPage> {
       trackLabel: _trackLabel(deck),
       bpm: bpm,
       playing: deck['playing'] == true,
-      waveformHeight: compact ? 72 : waveformHeight,
+      waveformHeight: compact ? 40 : waveformHeight,
       compact: compact,
       onPlay: () => unawaited(
         _send(deck['playing'] == true ? 'pause' : 'play', <String, dynamic>{
@@ -281,7 +282,7 @@ class _DeckPageState extends State<DeckPage> {
                   waveformHeight: widget.waveformHeight,
                   compact: compact,
                 ),
-                SizedBox(height: compact ? 4 : 8),
+                SizedBox(height: compact ? 2 : 8),
                 StemRack(
                   deck: _deckId(deck),
                   bridge: widget.bridge,
@@ -350,9 +351,9 @@ class _DeckPageState extends State<DeckPage> {
               style: TextStyle(color: colors.secondary),
             ),
           ],
-          const SizedBox(height: 12),
+          const SizedBox(height: 6),
           _decksLayout(panels, wide: wide),
-          const SizedBox(height: 12),
+          const SizedBox(height: 6),
           MixerSection(
             decks: decks.map(_deckId).toList(growable: false),
             compact: compact,
@@ -375,6 +376,16 @@ class _DeckPageState extends State<DeckPage> {
             onGain: (deck, value) => unawaited(
               _sendMixer('set_gain', <String, dynamic>{
                 'deck': deck,
+                'value': value,
+              }),
+            ),
+            // El protocolo admite unit 1|2; en la vista 4 DECKS el canal 3/4
+            // comparte unidad con el 1/2 (`(deck - 1) % 2`).
+            onFilter: (deck, value) => unawaited(
+              _sendMixer('set_effect', <String, dynamic>{
+                'unit': ((deck - 1) % 2) + 1,
+                'effect': 'filter',
+                'on': true,
                 'value': value,
               }),
             ),
@@ -422,12 +433,12 @@ class _DeckPageState extends State<DeckPage> {
         );
 
         // En escritorio mesa y biblioteca conviven sin scroll externo. La
-        // biblioteca recibe ~34% de la altura disponible (220-260 lógicos) y
-        // la mesa el resto; el scroll es interno en la tabla y en la mesa.
+        // biblioteca es generosa: ~45% de la altura disponible, con tabla de
+        // al menos 180 lógicos; la mesa se condensa para caber por encima.
         if (compact) {
-          final libraryHeight = (constraints.maxHeight * 0.32).clamp(
-            220.0,
-            260.0,
+          final libraryHeight = (constraints.maxHeight * 0.45).clamp(
+            240.0,
+            380.0,
           );
           final deskHeight = constraints.maxHeight - libraryHeight;
           return Column(

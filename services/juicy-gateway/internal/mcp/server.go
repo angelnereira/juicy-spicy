@@ -37,7 +37,9 @@ func (t Tool) Method() string { return t.method }
 // Tools devuelve el catálogo completo. Los nombres juicy.* son los mismos
 // que expone el MCP de Rust, ampliados con hotcue/loop/effect/analysis/record
 // y, en M4, con la capa de datos relacional (`juicy.db.*`), los stems
-// (`juicy.stems.*`) y `juicy.project.save`.
+// (`juicy.stems.*`) y `juicy.project.save`. En M5 se añaden la proyección de
+// análisis (`juicy.analysis.key`), el VU (`juicy.deck.vu`), la importación
+// de mezclas (`juicy.db.import_mix`) y la búsqueda (`juicy.library.search`).
 func Tools() []Tool {
 	deck := map[string]any{"type": "integer", "minimum": 1, "maximum": 2, "description": "Deck 1 o 2"}
 	bpm := map[string]any{"type": "number", "minimum": 60, "maximum": 200}
@@ -102,6 +104,12 @@ func Tools() []Tool {
 			InputSchema: object(map[string]any{"deck": deck}, "deck"),
 		},
 		{
+			// Lee `status` y proyecta el VU; ver forward().
+			Name: "juicy.deck.vu", method: "status",
+			Description: "Devuelve el VU estéreo del deck (1-2) como {deck, vu:[f32;2]}",
+			InputSchema: object(map[string]any{"deck": deck}, "deck"),
+		},
+		{
 			Name: "juicy.mixer.set_crossfader", method: "set_crossfader",
 			Description: "Ajusta el crossfader (0..=1)",
 			InputSchema: object(map[string]any{"value": unit}, "value"),
@@ -157,9 +165,25 @@ func Tools() []Tool {
 			InputSchema: object(map[string]any{"path": path, "deck": deck}),
 		},
 		{
+			// Proyecta get_analysis; ver forward().
+			Name: "juicy.analysis.key", method: "get_analysis",
+			Description: "Devuelve solo {key, estimated_bpm, energy} del análisis de una pista",
+			InputSchema: object(map[string]any{"path": path}, "path"),
+		},
+		{
 			Name: "juicy.library.scan", method: "library_scan",
 			Description: "Escanea una carpeta local y devuelve pistas con metadatos y BPM",
 			InputSchema: object(map[string]any{"path": path, "limit": map[string]any{"type": "integer", "minimum": 1}}, "path"),
+		},
+		{
+			// Proyecta db_query como {tracks, count}; ver forward().
+			Name: "juicy.library.search", method: "db_query",
+			Description: "Busca pistas por texto y carpeta en la base de datos (filters.search y filters.folder_path)",
+			InputSchema: object(map[string]any{
+				"query":       map[string]any{"type": "string", "description": "Texto a buscar"},
+				"folder_path": map[string]any{"type": "string", "description": "Carpeta opcional donde buscar"},
+				"limit":       map[string]any{"type": "integer", "minimum": 1, "description": "Máximo de resultados"},
+			}, "query"),
 		},
 		{
 			Name: "juicy.library.load", method: "library_load",
@@ -180,6 +204,11 @@ func Tools() []Tool {
 		{
 			Name: "juicy.db.import_folder", method: "db_import_folder",
 			Description: "Importa una carpeta de audio a la base de datos relacional",
+			InputSchema: object(map[string]any{"path": path}, "path"),
+		},
+		{
+			Name: "juicy.db.import_mix", method: "db_import_mix",
+			Description: "Importa un archivo .mix/.jsmx a la base de datos relacional",
 			InputSchema: object(map[string]any{"path": path}, "path"),
 		},
 		{
@@ -219,12 +248,13 @@ func Tools() []Tool {
 		},
 		{
 			Name: "juicy.stems.set", method: "stem_set",
-			Description: "Configura un stem del deck (ganancia y activado/desactivado)",
+			Description: "Configura un stem del deck (ganancia, intensidad y activado/desactivado)",
 			InputSchema: object(map[string]any{
-				"deck": deck,
-				"stem": map[string]any{"type": "string", "description": "Stem a configurar (según el daemon)"},
-				"gain": map[string]any{"type": "number", "minimum": 0, "maximum": 2, "description": "Ganancia del stem (0..=2)"},
-				"on":   map[string]any{"type": "boolean", "description": "Activa o desactiva el stem"},
+				"deck":      deck,
+				"stem":      map[string]any{"type": "string", "description": "Stem a configurar: voice|bass|instruments|percussion (o los nombres del daemon)"},
+				"gain":      map[string]any{"type": "number", "minimum": 0, "maximum": 2, "description": "Ganancia del stem (0..=2)"},
+				"on":        map[string]any{"type": "boolean", "description": "Activa o desactiva el stem"},
+				"intensity": map[string]any{"type": "number", "description": "Intensidad del stem (según el daemon; se reenvía tal cual)"},
 			}, "deck", "stem", "gain", "on"),
 		},
 		{
@@ -324,6 +354,21 @@ func (s *Server) CallTool(ctx context.Context, name string, args map[string]any)
 func (s *Server) forward(ctx context.Context, tool *Tool, args map[string]any) (json.RawMessage, error) {
 	params := clone(args)
 	switch tool.Name {
+	case "juicy.analysis.key":
+		// Proyección pública de get_analysis: el daemon puede devolver más
+		// campos, pero la tool solo expone clave, BPM estimado y energía.
+		path, _ := params["path"].(string)
+		return s.bridge.AnalysisKey(ctx, path)
+	case "juicy.deck.vu":
+		// Un snapshot `status`, no un método propio del daemon.
+		deck, _ := asInt(params["deck"])
+		return s.bridge.DeckVU(ctx, deck)
+	case "juicy.library.search":
+		// db_query con filtros estructurados y respuesta {tracks,count}.
+		query, _ := params["query"].(string)
+		folderPath, _ := params["folder_path"].(string)
+		limit, _ := asInt(params["limit"])
+		return s.bridge.SearchLibrary(ctx, query, folderPath, limit)
 	case "juicy.db.playlist.add":
 		// La tool expone `track_path`; el daemon acepta `path`/`track`.
 		if track, ok := params["track_path"]; ok {
@@ -404,12 +449,18 @@ func validate(tool *Tool, args map[string]any) error {
 			return fmt.Errorf("bpm debe estar entre 60 y 200")
 		}
 	}
-	for _, field := range []string{"path", "url", "playlist", "track_path", "name", "stem"} {
+	for _, field := range []string{"path", "url", "playlist", "track_path", "name", "stem", "query", "folder_path"} {
 		if raw, ok := args[field]; ok {
 			text, isString := raw.(string)
 			if !isString || strings.TrimSpace(text) == "" {
 				return fmt.Errorf("%s no puede estar vacío", field)
 			}
+		}
+	}
+	if raw, ok := args["limit"]; ok {
+		limit, ok := asInt(raw)
+		if !ok || limit < 1 {
+			return fmt.Errorf("limit debe ser un entero >= 1")
 		}
 	}
 	if raw, ok := args["gain"]; ok {

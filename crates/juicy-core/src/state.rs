@@ -229,6 +229,10 @@ pub struct DeckState {
     /// palabra reservada en Rust, de ahí el nombre interno `loop_range`).
     #[serde(default, rename = "loop")]
     pub loop_range: Option<LoopState>,
+    /// Nivel RMS real de la salida por canal, medido por el callback de CPAL
+    /// (`[izquierdo, derecho]`). No se deriva del BPM.
+    #[serde(default)]
+    pub vu: [f32; 2],
 }
 
 impl DeckState {
@@ -244,6 +248,7 @@ impl DeckState {
             position_frames: 0,
             hotcues: default_hotcues(),
             loop_range: None,
+            vu: [0.0, 0.0],
         }
     }
 }
@@ -761,6 +766,16 @@ impl AppState {
         self.events.emit(Event::RecordingChanged { active, path });
     }
 
+    /// Refleja el nivel RMS medido por el backend CPAL en el snapshot, sin
+    /// emitir eventos: el VU cambia en cada callback y no debe generar un push
+    /// por sí mismo. Los valores no finitos se convierten en silencio.
+    pub fn set_vu(&self, id: u8, vu: [f32; 2]) {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(deck) = inner.decks.iter_mut().find(|deck| deck.id == id) {
+            deck.vu = vu.map(|value| if value.is_finite() { value.max(0.0) } else { 0.0 });
+        }
+    }
+
     /// Iguala el BPM del deck al del otro deck (en un par de 2 decks, a su
     /// contraparte; con más decks, al primero que no sea él mismo) y devuelve
     /// la posición de fase destino (cuantizada si `quantize` está activo).
@@ -826,7 +841,7 @@ mod tests {
         let json = serde_json::to_string(&AppState::new().snapshot()).unwrap();
         assert_eq!(
             json,
-            r#"{"product":"juicy-spicy","decks":[{"id":1,"bpm":128.0,"playing":false,"track":null,"gain":1.0,"eq":{"low":1.0,"mid":1.0,"high":1.0},"position_frames":0,"hotcues":[null,null,null,null,null,null,null,null],"loop":null}],"audio":"stopped","crossfader":0.5,"settings":{"bridge_host":"127.0.0.1","bridge_port":8787,"audio_latency_ms":20,"theme_seed":null,"last_project":null,"quantize":true,"autoplay":false,"vinyl_mode":false},"effects":[{"effect":null,"on":false,"value":null,"mode":"lp"},{"effect":null,"on":false,"value":null,"mode":"lp"}],"recording":{"active":false,"path":null}}"#
+            r#"{"product":"juicy-spicy","decks":[{"id":1,"bpm":128.0,"playing":false,"track":null,"gain":1.0,"eq":{"low":1.0,"mid":1.0,"high":1.0},"position_frames":0,"hotcues":[null,null,null,null,null,null,null,null],"loop":null,"vu":[0.0,0.0]}],"audio":"stopped","crossfader":0.5,"settings":{"bridge_host":"127.0.0.1","bridge_port":8787,"audio_latency_ms":20,"theme_seed":null,"last_project":null,"quantize":true,"autoplay":false,"vinyl_mode":false},"effects":[{"effect":null,"on":false,"value":null,"mode":"lp"},{"effect":null,"on":false,"value":null,"mode":"lp"}],"recording":{"active":false,"path":null}}"#
         );
     }
 
@@ -840,6 +855,7 @@ mod tests {
         assert_eq!(snapshot.decks[0].position_frames, 0);
         assert_eq!(snapshot.decks[0].hotcues, default_hotcues());
         assert_eq!(snapshot.decks[0].loop_range, None);
+        assert_eq!(snapshot.decks[0].vu, [0.0, 0.0]);
         assert_eq!(snapshot.effects, default_effects());
         assert_eq!(snapshot.recording, RecordingState::default());
 
@@ -1091,6 +1107,27 @@ mod tests {
         let json = serde_json::to_value(&snap).unwrap();
         assert_eq!(json["recording"]["active"], true);
         assert!(json["recording"]["path"].as_str().unwrap().ends_with(".wav"));
+    }
+
+    #[test]
+    fn vu_is_per_deck_sanitized_and_does_not_emit_events() {
+        let state = AppState::with_decks(2);
+        let seen = Arc::new(AtomicUsize::new(0));
+        let sink = Arc::clone(&seen);
+        state.events().subscribe(move |_| {
+            sink.fetch_add(1, Ordering::SeqCst);
+        });
+
+        state.set_vu(1, [0.5, 0.25]);
+        state.set_vu(2, [f32::NAN, -1.0]);
+        state.set_vu(9, [1.0, 1.0]); // deck inexistente: se ignora
+
+        let snap = state.snapshot();
+        assert_eq!(snap.decks[0].vu, [0.5, 0.25]);
+        assert_eq!(snap.decks[1].vu, [0.0, 0.0]);
+        assert_eq!(seen.load(Ordering::SeqCst), 0, "el VU no genera eventos");
+        let json = serde_json::to_value(&snap).unwrap();
+        assert_eq!(json["decks"][0]["vu"][1], 0.25);
     }
 
     #[test]

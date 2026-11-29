@@ -545,7 +545,7 @@ void main() {
     expect(find.byKey(const Key('mixer-notice')), findsOneWidget);
   });
 
-  testWidgets('los stems envían stem_set con deck, stem, gain y on', (
+  testWidgets('los stems envían stem_set con deck, stem, gain, intensity y on', (
     tester,
   ) async {
     final semantics = tester.ensureSemantics();
@@ -553,10 +553,10 @@ void main() {
     await tester.pumpWidget(wrap(DeckPage(bridge: fake)));
     await tester.pumpAndSettle();
 
-    expect(find.bySemanticsLabel('stem-1-bass'), findsOneWidget);
-    expect(find.bySemanticsLabel('stem-2-air-vocal'), findsOneWidget);
+    expect(find.bySemanticsLabel('stem-1-voice'), findsOneWidget);
+    expect(find.bySemanticsLabel('stem-2-percussion'), findsOneWidget);
 
-    final finder = find.byKey(const Key('stem-1-bass-toggle'));
+    final finder = find.byKey(const Key('stem-1-voice-toggle'));
     await tester.ensureVisible(finder);
     await tester.pumpAndSettle();
     await tester.tap(finder);
@@ -566,18 +566,18 @@ void main() {
     expect(calls, hasLength(1));
     expect(calls.single.params, <String, dynamic>{
       'deck': 1,
-      'stem': 'bass',
+      'stem': 'voice',
       'gain': 0.5,
+      'intensity': 0.5,
       'on': true,
     });
 
-    // AIR/VOCAL se etiqueta `air-vocal` pero viaja como `air` (Stem::parse).
-    final air = find.byKey(const Key('stem-1-air-vocal-toggle'));
-    await tester.ensureVisible(air);
+    final bass = find.byKey(const Key('stem-2-bass-toggle'));
+    await tester.ensureVisible(bass);
     await tester.pumpAndSettle();
-    await tester.tap(air);
+    await tester.tap(bass);
     await tester.pumpAndSettle();
-    expect(fake.callsTo('stem_set').last.params?['stem'], 'air');
+    expect(fake.callsTo('stem_set').last.params?['stem'], 'bass');
     semantics.dispose();
   });
 
@@ -767,8 +767,8 @@ void main() {
       expect(tester.takeException(), isNull);
       expect(find.byKey(const Key('deck-1-play')), findsOneWidget);
       expect(find.byKey(const Key('deck-2-play')), findsOneWidget);
-      expect(find.byKey(const Key('stem-1-air-vocal')), findsOneWidget);
-      expect(find.byKey(const Key('stem-2-air-vocal')), findsOneWidget);
+      expect(find.byKey(const Key('stem-1-voice')), findsOneWidget);
+      expect(find.byKey(const Key('stem-2-voice')), findsOneWidget);
 
       // Todas las zonas deben quedar dentro del viewport lógico.
       for (final key in const <String>[
@@ -801,8 +801,220 @@ void main() {
         lessThanOrEqualTo(library.top + 0.5),
         reason: 'mixer ($mixer) solapa la biblioteca ($library)',
       );
+
+      // La biblioteca es generosa (~45% de la altura) y su tabla >= 180.
+      expect(
+        library.height,
+        greaterThanOrEqualTo(320.0),
+        reason: 'biblioteca demasiado baja: $library',
+      );
+      final table = tester.getRect(find.byKey(const Key('library-table')));
+      expect(
+        table.height,
+        greaterThanOrEqualTo(180.0),
+        reason: 'tabla de biblioteca demasiado baja: $table',
+      );
     },
   );
+
+  testWidgets('el knob de GAIN arrastrado envía set_gain', (tester) async {
+    final semantics = tester.ensureSemantics();
+    final fake = FakeBridge(state: snapshot());
+    await tester.pumpWidget(wrap(DeckPage(bridge: fake)));
+    await tester.pumpAndSettle();
+
+    expect(find.bySemanticsLabel('knob-1-gain'), findsOneWidget);
+    final finder = find.byKey(const Key('knob-1-gain'));
+    expect(finder, findsOneWidget);
+    await tester.ensureVisible(finder);
+    await tester.pumpAndSettle();
+    await tester.drag(finder, const Offset(0, -40));
+    await tester.pumpAndSettle();
+
+    final calls = fake.callsTo('set_gain');
+    expect(calls, hasLength(1));
+    expect(calls.single.params, containsPair('deck', 1));
+    expect(calls.single.params?['value'], greaterThan(0.5));
+    semantics.dispose();
+  });
+
+  testWidgets('el knob de HI envía set_eq con band high', (tester) async {
+    final fake = FakeBridge(state: snapshot());
+    await tester.pumpWidget(wrap(DeckPage(bridge: fake)));
+    await tester.pumpAndSettle();
+
+    expect(find.bySemanticsLabel('knob-1-high'), findsOneWidget);
+    final finder = find.byKey(const Key('knob-1-high'));
+    await tester.ensureVisible(finder);
+    await tester.pumpAndSettle();
+    await tester.drag(finder, const Offset(0, -40));
+    await tester.pumpAndSettle();
+
+    final calls = fake.callsTo('set_eq');
+    expect(calls, hasLength(1));
+    expect(calls.single.params, containsPair('deck', 1));
+    expect(calls.single.params, containsPair('band', 'high'));
+    expect(calls.single.params?['value'], greaterThan(0.5));
+  });
+
+  testWidgets('el knob de FILTER envía set_effect filter por canal', (
+    tester,
+  ) async {
+    final fake = FakeBridge(state: snapshot());
+    await tester.pumpWidget(wrap(DeckPage(bridge: fake)));
+    await tester.pumpAndSettle();
+
+    expect(find.bySemanticsLabel('knob-2-filter'), findsOneWidget);
+    final finder = find.byKey(const Key('knob-2-filter'));
+    await tester.ensureVisible(finder);
+    await tester.pumpAndSettle();
+    await tester.drag(finder, const Offset(0, -40));
+    await tester.pumpAndSettle();
+
+    final calls = fake.callsTo('set_effect');
+    expect(calls, hasLength(1));
+    final params = calls.single.params!;
+    expect(params, containsPair('unit', 2));
+    expect(params, containsPair('effect', 'filter'));
+    expect(params, containsPair('on', true));
+    expect(params['value'], greaterThan(0.5));
+  });
+
+  testWidgets('doble toque resetea el AnalogKnob al valor neutro', (
+    tester,
+  ) async {
+    final values = <double>[];
+    await tester.pumpWidget(
+      wrap(
+        SizedBox(
+          width: 80,
+          height: 80,
+          child: AnalogKnob(
+            key: const Key('knob-reset'),
+            semanticsLabel: 'knob-reset',
+            value: 0.8,
+            onChanged: values.add,
+            onChangeEnd: values.add,
+          ),
+        ),
+      ),
+    );
+    expect(find.bySemanticsLabel('knob-reset'), findsOneWidget);
+
+    final finder = find.byKey(const Key('knob-reset'));
+    await tester.tap(finder);
+    await tester.pump(const Duration(milliseconds: 50));
+    await tester.tap(finder);
+    await tester.pumpAndSettle();
+
+    expect(values, isNotEmpty);
+    expect(values.last, 0.5);
+  });
+
+  testWidgets('el knob de VOZ envía stem_set con intensity', (tester) async {
+    final fake = FakeBridge(state: snapshot());
+    await tester.pumpWidget(wrap(DeckPage(bridge: fake)));
+    await tester.pumpAndSettle();
+
+    expect(find.bySemanticsLabel('stem-1-voice-gain'), findsOneWidget);
+    final finder = find.byKey(const Key('stem-1-voice-gain'));
+    await tester.ensureVisible(finder);
+    await tester.pumpAndSettle();
+    await tester.drag(finder, const Offset(0, -30));
+    await tester.pumpAndSettle();
+
+    final calls = fake.callsTo('stem_set');
+    expect(calls, hasLength(1));
+    expect(calls.single.params, containsPair('deck', 1));
+    expect(calls.single.params, containsPair('stem', 'voice'));
+    expect(calls.single.params?['intensity'], greaterThan(0.5));
+    expect(
+      calls.single.params?['gain'],
+      calls.single.params?['intensity'],
+    );
+  });
+
+  testWidgets('la búsqueda envía folder_path y search en db_query', (
+    tester,
+  ) async {
+    final semantics = tester.ensureSemantics();
+    final fake = FakeBridge(state: snapshot());
+    await tester.pumpWidget(wrap(DeckPage(bridge: fake)));
+    await tester.pumpAndSettle();
+
+    final folder = find.byKey(const Key('library-tree-Tracks'));
+    await tester.ensureVisible(folder);
+    await tester.pumpAndSettle();
+    await tester.tap(folder);
+    await tester.pumpAndSettle();
+
+    await tester.enterText(
+      find.byKey(const Key('library-search')),
+      'Rakatakata',
+    );
+    await tester.pumpAndSettle();
+
+    final calls = fake.callsTo('db_query');
+    expect(calls, isNotEmpty);
+    final filters = calls.last.params?['filters'] as Map;
+    expect(filters, containsPair('search', 'Rakatakata'));
+    expect(filters, containsPair('folder_path', LibraryPanel.defaultImportPath));
+    expect(find.byKey(const Key('library-folder-chip')), findsOneWidget);
+    expect(find.byKey(const Key('library-result-count')), findsOneWidget);
+    semantics.dispose();
+  });
+
+  testWidgets('un daemon sin folder_path degrada filtrando en local', (
+    tester,
+  ) async {
+    final fake = _NoFolderBridge();
+    await tester.pumpWidget(wrap(DeckPage(bridge: fake)));
+    await tester.pumpAndSettle();
+
+    final folder = find.byKey(const Key('library-tree-Tracks'));
+    await tester.ensureVisible(folder);
+    await tester.pumpAndSettle();
+    await tester.tap(folder);
+    await tester.pumpAndSettle();
+
+    expect(tester.takeException(), isNull);
+    final calls = fake.callsTo('db_query');
+    expect(calls, isNotEmpty);
+    final filters = calls.last.params?['filters'] as Map;
+    expect(filters, isNot(containsPair('folder_path', anything)));
+    expect(find.byKey(const Key('library-notice')), findsOneWidget);
+    expect(find.textContaining('Filtro de carpeta aplicado localmente'), findsOneWidget);
+    expect(find.byKey(const Key('library-table')), findsOneWidget);
+  });
+
+  testWidgets('la búsqueda local encuentra letra y etiquetas', (tester) async {
+    final fake = FakeBridge();
+    await tester.pumpWidget(
+      wrap(
+        LibraryPanel(
+          tracks: const <LibraryTrack>[
+            LibraryTrack(
+              title: 'Ritmo',
+              artist: 'DJ',
+              bpm: 120,
+              lyrics: 'estribillo del sol',
+              tags: 'reggaeton sunset',
+            ),
+          ],
+          bridge: fake,
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    await tester.enterText(find.byKey(const Key('library-search')), 'estribillo');
+    await tester.pumpAndSettle();
+    expect(find.byKey(const Key('library-track-1')), findsOneWidget);
+
+    await tester.enterText(find.byKey(const Key('library-search')), 'reggaeton');
+    await tester.pumpAndSettle();
+    expect(find.byKey(const Key('library-track-1')), findsOneWidget);
+  });
 }
 
 /// Doble que reproduce el BridgeException del daemon sin OAuth.
@@ -847,6 +1059,26 @@ class _FailingDbQueryBridge extends FakeBridge {
     if (method == 'db_query') {
       calls.add((method: method, params: params));
       throw Exception('db_query no disponible en el daemon');
+    }
+    return super.send(method, params);
+  }
+}
+
+/// Doble que rechaza `folder_path`: obliga a la UI a filtrar en local.
+class _NoFolderBridge extends FakeBridge {
+  _NoFolderBridge() : super(state: snapshot());
+
+  @override
+  Future<Map<String, dynamic>> send(
+    String method, [
+    Map<String, dynamic>? params,
+  ]) async {
+    final filters = params?['filters'];
+    if (method == 'db_query' &&
+        filters is Map &&
+        filters.containsKey('folder_path')) {
+      calls.add((method: method, params: params));
+      throw Exception('folder_path no soportado por el daemon');
     }
     return super.send(method, params);
   }
