@@ -8,8 +8,9 @@
 //! daemon atiende conexiones. El deck 1 queda a 128 BPM y el deck 2 a 124 BPM
 //! para que la UItipo Mixxx vea dos decks con estado distinto.
 
-use juicy_audio::{CpalBackend, WavData};
-use juicy_bridge::serve;
+use juicy_audio::{AudioClip, CpalBackend, WavData};
+use juicy_bridge::serve_with_backends;
+use juicy_bridge::DeckBackends;
 use juicy_core::{AppState, AudioBackend, AudioConfig, Settings};
 
 const DEFAULT_HOST: &str = "127.0.0.1";
@@ -76,17 +77,17 @@ fn run() -> Result<(), String> {
         ),
     }
 
-    // Se mantienen vivos durante el serve: al caer los backends se detendría
-    // la reproducción del demo.
-    let _demo_backends = if cli.demo {
-        Some(start_demo(&state)?)
-    } else {
-        None
-    };
+    // El gestor se comparte con `dispatch`: los streams del demo siguen vivos
+    // y las peticiones `load_track`/`play`/`cue` actúan sobre esos mismos
+    // backends, no solo sobre el estado.
+    let backends: DeckBackends = juicy_bridge::new_backends();
+    if cli.demo {
+        start_demo(&state, &backends)?;
+    }
 
     let addr = format!("{}:{}", cli.host, cli.port);
     eprintln!("juicy-bridge escuchando en {addr}");
-    serve(addr, state)
+    serve_with_backends(addr, state, backends)
 }
 
 /// Abre un backend CPAL independiente y le carga una copia del WAV del demo.
@@ -102,33 +103,42 @@ fn open_demo_deck(wav: &WavData) -> Result<CpalBackend, String> {
     Ok(backend)
 }
 
-/// Carga el WAV del demo en los dos decks y devuelve los backends que deben
-/// permanecer vivos mientras el daemon atiende conexiones.
+/// Carga el WAV del demo en los dos decks y registra sus backends en el
+/// gestor compartido con `dispatch`, que los mantiene vivos durante el serve.
 ///
 /// Seguridad de los dos streams: cada `CpalBackend` posee su propio `Stream`,
-/// su propio `Arc<WavData>` y sus atómicos (`cursor`, `playing`, `gain`); no
+/// su propio `Arc<AudioClip>` y sus atómicos (`cursor`, `playing`, `gain`); no
 /// comparten memoria mutable ni cerrojos en los callbacks, y CPAL mezcla los
 /// streams en el dispositivo de salida. Por eso es seguro abrir dos backends
 /// y cargar la demo también en el deck 2 (128 BPM en el deck 1, 124 en el 2).
-/// El BPM es metadato del estado: el demo no hace time-stretch del WAV, así
+/// El BPM es metadato del estado: el demo no hace time-stretch del clip, así
 /// que ambos suenan a la velocidad nativa sin artefactos de remuestreo.
 ///
 /// Si el dispositivo rechaza el segundo stream (p. ej. un backend ALSA sin
 /// `dmix`), el deck 2 se deja parado y sin pista en lugar de derribar el
 /// daemon: el estado sigue teniendo dos decks y la UI puede cargarlo después.
-fn start_demo(state: &AppState) -> Result<Vec<CpalBackend>, String> {
-    let wav = WavData::from_path(DEMO_WAV)?;
-    let mut backends = vec![open_demo_deck(&wav)?];
+fn start_demo(state: &AppState, backends: &DeckBackends) -> Result<usize, String> {
+    let wav = AudioClip::from_path(DEMO_WAV)?;
+    let first = open_demo_deck(&wav)?;
+    backends
+        .lock()
+        .map_err(|_| "el gestor de backends está envenenado".to_string())?
+        .insert(1, first);
 
     state.set_track(1, DEMO_WAV.to_string())?;
     state.set_playing(1, true)?;
 
+    let mut active = 1usize;
     match open_demo_deck(&wav) {
         Ok(second) => {
-            backends.push(second);
+            backends
+                .lock()
+                .map_err(|_| "el gestor de backends está envenenado".to_string())?
+                .insert(2, second);
             state.set_track(2, DEMO_WAV.to_string())?;
             state.set_playing(2, true)?;
             state.set_bpm(2, 124.0)?;
+            active += 1;
         }
         Err(error) => {
             eprintln!(
@@ -141,11 +151,8 @@ fn start_demo(state: &AppState) -> Result<Vec<CpalBackend>, String> {
     // Refleja en el snapshot que el motor de audio real está reproduciendo.
     state.set_audio_running(AudioConfig::default().sample_rate);
 
-    eprintln!(
-        "juicy-bridge demo: {} streams activos, deck 1 = {DEMO_WAV}",
-        backends.len()
-    );
-    Ok(backends)
+    eprintln!("juicy-bridge demo: {active} streams activos, deck 1 = {DEMO_WAV}");
+    Ok(active)
 }
 
 #[cfg(test)]

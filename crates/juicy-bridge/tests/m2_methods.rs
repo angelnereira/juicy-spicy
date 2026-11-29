@@ -278,9 +278,15 @@ fn library_load_is_an_alias_of_load_track_and_pushes() {
             "path": path.to_str().unwrap()
         })),
     );
-    assert_eq!(response["ok"], true);
+    assert_eq!(response["ok"], true, "{}", response["error"]);
     assert_eq!(response["result"]["decks"][1]["track"], path.to_str().unwrap());
     assert_eq!(response["result"]["decks"].as_array().unwrap().len(), 2);
+    // El WAV temporal se decodificó y se entregó al backend real del deck 2:
+    // si hay dispositivo CPAL suena; si no, el estado NO finge que suena.
+    assert_eq!(
+        response["result"]["decks"][1]["playing"],
+        juicy_audio::has_output_device()
+    );
 
     let mut pushed = String::new();
     observer.read_line(&mut pushed).expect("leer push");

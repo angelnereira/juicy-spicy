@@ -23,8 +23,13 @@
 //! El transporte usa `std::net::TcpListener` y un hilo por conexión; no hay
 //! dependencias de async runtime. El push lo emite un hilo de eventos único
 //! que escribe en los sockets registrados y descarta los que ya murieron.
+//!
+//! `load_track`/`library_load` decodifican la ruta real (MP3, WAV, FLAC, OGG o
+//! M4A) y cargan el clip en un backend CPAL por deck que vive durante todo el
+//! `serve`. Los controles de deck actúan también sobre ese backend real.
 
-use juicy_core::{AppState, EqBand, Settings};
+use juicy_audio::{has_output_device, AudioClip, CpalBackend};
+use juicy_core::{AppState, AudioBackend, AudioConfig, EqBand, Settings};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -53,16 +58,43 @@ type ClientId = u64;
 type SharedClients = Arc<Mutex<HashMap<ClientId, Arc<Mutex<TcpStream>>>>>;
 /// (cliente que originó el cambio o `None` para todos, línea ya serializada).
 type Push = (Option<ClientId>, String);
+/// Petición enviada al hilo de control junto con su canal de respuesta.
+type ControlRequest = (Request, Sender<(Value, Option<String>)>);
+
+/// Backends de audio reales, uno por deck. Los `Stream` de CPAL no son `Send`
+/// en todas las plataformas: este gestor vive en el hilo de control del
+/// `serve` y las conexiones le envían las peticiones por canal, sin moverlo.
+pub type DeckBackends = Arc<Mutex<HashMap<u8, CpalBackend>>>;
+
+/// Crea un gestor de backends vacío (lo usa el daemon y los tests).
+// El `Arc` es intencional: la API del puente expone el mismo gestor por deck,
+// pero los `Stream` de CPAL no son `Send`. Se mantiene en el hilo de control.
+#[allow(clippy::arc_with_non_send_sync)]
+pub fn new_backends() -> DeckBackends {
+    Arc::new(Mutex::new(HashMap::new()))
+}
 
 /// Enlaza `addr` y atiende conexiones hasta que el listener se cierra.
 ///
 /// `addr` acepta lo que acepte `ToSocketAddrs` (`"127.0.0.1:8787"`, un
-/// `SocketAddr`, etc.). Cada conexión se atiende en su propio hilo y comparte
-/// un clon de `AppState`.
+/// `SocketAddr`, etc.). Cada conexión se atiende en su propio hilo; todas las
+/// peticiones se serializan en el hilo de control, que es el único que toca
+/// los backends de audio.
 pub fn serve<A: ToSocketAddrs>(addr: A, state: AppState) -> Result<(), String> {
+    serve_with_backends(addr, state, new_backends())
+}
+
+/// Igual que [`serve`] pero con un gestor de backends ya creado, para que el
+/// daemon pueda precargar el demo y compartir esos mismos streams con el
+/// `dispatch` de las conexiones.
+pub fn serve_with_backends<A: ToSocketAddrs>(
+    addr: A,
+    state: AppState,
+    backends: DeckBackends,
+) -> Result<(), String> {
     let listener = TcpListener::bind(addr)
         .map_err(|e| format!("no se pudo enlazar el puente TCP: {e}"))?;
-    serve_listener(listener, state)
+    serve_listener_with_backends(listener, state, backends)
 }
 
 /// Igual que [`serve`] pero con el `TcpListener` ya enlazado.
@@ -70,27 +102,57 @@ pub fn serve<A: ToSocketAddrs>(addr: A, state: AppState) -> Result<(), String> {
 /// Permite arrancar el daemon en un puerto efímero (`127.0.0.1:0`) sin carrera
 /// entre «descubrir el puerto» y «enlazarlo», algo que usan los tests.
 pub fn serve_listener(listener: TcpListener, state: AppState) -> Result<(), String> {
+    serve_listener_with_backends(listener, state, new_backends())
+}
+
+/// Igual que [`serve_listener`] pero compartiendo el gestor de backends dado.
+///
+/// El hilo que llama a esta función se convierte en el hilo de control: los
+/// streams CPAL se crean y se destruyen ahí, nunca se envían a otro hilo.
+pub fn serve_listener_with_backends(
+    listener: TcpListener,
+    state: AppState,
+    backends: DeckBackends,
+) -> Result<(), String> {
     let clients: SharedClients = Arc::new(Mutex::new(HashMap::new()));
     let push_tx = spawn_event_thread(Arc::clone(&clients))?;
-    let mut next_id = 0u64;
+    let (control_tx, control_rx) = mpsc::channel::<ControlRequest>();
 
-    for stream in listener.incoming() {
-        match stream {
-            Ok(stream) => {
-                next_id = next_id.wrapping_add(1);
-                let client_id = next_id;
-                let state = state.clone();
-                let clients = Arc::clone(&clients);
-                let push_tx = push_tx.clone();
-                thread::Builder::new()
-                    .name(format!("juicy-bridge-conn-{client_id}"))
-                    .spawn(move || {
-                        handle_connection(client_id, stream, state, clients, push_tx);
-                    })
-                    .map_err(|e| format!("no se pudo lanzar el hilo de conexión: {e}"))?;
+    // Aceptar conexiones en su propio hilo permite que el hilo de control se
+    // quede atendiendo peticiones (y por tanto los backends) sin bloquearse.
+    let clients_for_accept = Arc::clone(&clients);
+    let push_for_accept = push_tx.clone();
+    thread::Builder::new()
+        .name("juicy-bridge-accept".to_string())
+        .spawn(move || {
+            let mut next_id = 0u64;
+            for stream in listener.incoming() {
+                match stream {
+                    Ok(stream) => {
+                        next_id = next_id.wrapping_add(1);
+                        let client_id = next_id;
+                        let clients = Arc::clone(&clients_for_accept);
+                        let control_tx = control_tx.clone();
+                        let push_tx = push_for_accept.clone();
+                        if let Err(e) = thread::Builder::new()
+                            .name(format!("juicy-bridge-conn-{client_id}"))
+                            .spawn(move || {
+                                handle_connection(client_id, stream, clients, control_tx, push_tx);
+                            })
+                        {
+                            eprintln!("juicy-bridge: no se pudo lanzar la conexión {client_id}: {e}");
+                        }
+                    }
+                    Err(e) => eprintln!("juicy-bridge: conexión rechazada: {e}"),
+                }
             }
-            Err(e) => eprintln!("juicy-bridge: conexión rechazada: {e}"),
-        }
+        })
+        .map_err(|e| format!("no se pudo lanzar el hilo de aceptación: {e}"))?;
+
+    // Único punto donde se ejecuta `dispatch`: aquí viven los streams reales.
+    while let Ok((request, reply_tx)) = control_rx.recv() {
+        let response = handle_request(&state, &backends, request);
+        let _ = reply_tx.send(response);
     }
 
     Ok(())
@@ -155,8 +217,8 @@ fn broadcast_line(clients: &SharedClients, line: &str, origin: Option<ClientId>)
 fn handle_connection(
     client_id: ClientId,
     stream: TcpStream,
-    state: AppState,
     clients: SharedClients,
+    control_tx: Sender<ControlRequest>,
     push_tx: Sender<Push>,
 ) {
     let writer = match stream.try_clone() {
@@ -182,7 +244,18 @@ fn handle_connection(
         }
 
         let (response, pending_push) = match serde_json::from_str::<Request>(&line) {
-            Ok(request) => handle_request(&state, request),
+            Ok(request) => {
+                // El hilo de control ejecuta `dispatch` con el gestor de
+                // backends; esta conexión solo espera su respuesta.
+                let (reply_tx, reply_rx) = mpsc::channel();
+                if control_tx.send((request, reply_tx)).is_err() {
+                    break;
+                }
+                match reply_rx.recv() {
+                    Ok(result) => result,
+                    Err(_) => break,
+                }
+            }
             Err(e) => (
                 json!({
                     "id": Value::Null,
@@ -229,9 +302,13 @@ fn handle_connection(
 /// Convierte una petición en `(respuesta, push pendiente)`. El push NO se envía
 /// aquí: el hilo de conexión lo encola después de haber escrito la respuesta,
 /// para que nunca corra delante de ella en el socket del solicitante.
-fn handle_request(state: &AppState, request: Request) -> (Value, Option<String>) {
+fn handle_request(
+    state: &AppState,
+    backends: &DeckBackends,
+    request: Request,
+) -> (Value, Option<String>) {
     let Request { id, method, params } = request;
-    match dispatch(state, &method, &params) {
+    match dispatch(state, backends, &method, &params) {
         Ok((result, push)) => (
             json!({ "id": id, "ok": true, "result": result }),
             push,
@@ -245,6 +322,7 @@ fn handle_request(state: &AppState, request: Request) -> (Value, Option<String>)
 
 fn dispatch(
     state: &AppState,
+    backends: &DeckBackends,
     method: &str,
     params: &Value,
 ) -> Result<(Value, Option<String>), String> {
@@ -256,16 +334,36 @@ fn dispatch(
                 .get("path")
                 .and_then(Value::as_str)
                 .ok_or_else(|| "path requerido".to_string())?;
+            // Decodificar ANTES de tocar el estado: un archivo inexistente o
+            // corrupto no debe dejar el deck como si estuviera sonando.
+            let clip = AudioClip::from_path(path)
+                .map_err(|e| format!("no se pudo cargar audio de {path}: {e}"))?;
+            let config = AudioConfig::default();
+            let started = load_clip_in_deck(backends, deck, clip, &config)?;
             state.set_track(deck, path.to_string())?;
+            state.set_playing(deck, started)?;
+            if started {
+                state.set_audio_running(config.sample_rate);
+            }
             changed(state)
         }
         "play" => {
             let deck = parse_deck(params)?;
+            if let Some(result) = with_backend(backends, deck, AudioBackend::play) {
+                result?;
+                state.set_audio_running(AudioConfig::default().sample_rate);
+            }
             state.set_playing(deck, true)?;
             changed(state)
         }
         "pause" => {
             let deck = parse_deck(params)?;
+            if let Some(result) = with_backend(backends, deck, AudioBackend::pause) {
+                result?;
+                if !any_backend_playing(backends) {
+                    state.set_audio_stopped();
+                }
+            }
             state.set_playing(deck, false)?;
             changed(state)
         }
@@ -282,6 +380,7 @@ fn dispatch(
             let deck = parse_deck(params)?;
             let value = parse_unit(params, "value")?;
             state.set_gain(deck, value)?;
+            with_backend(backends, deck, |backend| backend.set_gain(value as f32));
             changed(state)
         }
         // Alias usado por la sección de mezcla de la UI (`volume` en vez de
@@ -290,6 +389,7 @@ fn dispatch(
             let deck = parse_deck(params)?;
             let value = parse_unit(params, "volume")?;
             state.set_gain(deck, value)?;
+            with_backend(backends, deck, |backend| backend.set_gain(value as f32));
             changed(state)
         }
         "set_eq" => {
@@ -311,11 +411,25 @@ fn dispatch(
         "cue" => {
             let deck = parse_deck(params)?;
             state.cue(deck)?;
+            with_backend(backends, deck, |backend| backend.cue());
             changed(state)
         }
         "sync" => {
             let deck = parse_deck(params)?;
+            // `state.sync` valida que exista otro deck y copia su BPM.
             state.sync(deck)?;
+            // El BPM no puede time-stretch el clip, pero sí alineamos el
+            // cursor real del deck con el del otro deck para que arranquen
+            // desde el mismo punto.
+            let other = state
+                .snapshot()
+                .decks
+                .into_iter()
+                .find(|other| other.id != deck)
+                .map(|other| other.id);
+            if let Some(cursor) = other.and_then(|id| with_backend(backends, id, |b| b.cursor())) {
+                with_backend(backends, deck, move |b| b.set_cursor(cursor));
+            }
             changed(state)
         }
         "youtube_import" => {
@@ -434,6 +548,69 @@ fn dispatch(
         }
         other => Err(format!("method desconocido: {other}")),
     }
+}
+
+/// Ejecuta `action` sobre el backend real del deck, si existe. Los backends se
+/// crean bajo demanda al cargar una pista; un deck sin pista no tiene backend.
+fn with_backend<F, R>(backends: &DeckBackends, deck: u8, action: F) -> Option<R>
+where
+    F: FnOnce(&mut CpalBackend) -> R,
+{
+    let mut map = backends.lock().ok()?;
+    let backend = map.get_mut(&deck)?;
+    Some(action(backend))
+}
+
+/// `true` si algún backend está reproduciendo audio real.
+fn any_backend_playing(backends: &DeckBackends) -> bool {
+    backends
+        .lock()
+        .map(|map| map.values().any(|backend| backend.is_playing()))
+        .unwrap_or(false)
+}
+
+/// Abre (si hace falta), carga y arranca el backend del deck. Devuelve `true`
+/// solo cuando hay salida real en marcha; en un equipo sin dispositivo CPAL el
+/// clip queda cargado y listo, pero la función devuelve `false` para que el
+/// estado no finja que suena.
+fn load_clip_in_deck(
+    backends: &DeckBackends,
+    deck: u8,
+    clip: AudioClip,
+    config: &AudioConfig,
+) -> Result<bool, String> {
+    let mut map = backends
+        .lock()
+        .map_err(|_| "el gestor de backends está envenenado".to_string())?;
+    let mut backend = map.remove(&deck).unwrap_or_else(CpalBackend::new);
+    let has_device = has_output_device();
+
+    let result = (|| -> Result<bool, String> {
+        if has_device && !backend.is_open() {
+            AudioBackend::open(&mut backend, config)?;
+        }
+        // `load` reconstruye el stream si ya existía: al cambiar de pista se
+        // descarta el clip anterior sin detener los demás decks.
+        backend.load(clip)?;
+        if has_device {
+            AudioBackend::play(&mut backend)?;
+            Ok(true)
+        } else {
+            eprintln!(
+                "juicy-bridge: sin dispositivo de salida; el deck {deck} carga la pista pero no suena"
+            );
+            let _ = AudioBackend::pause(&mut backend);
+            Ok(false)
+        }
+    })();
+
+    if result.is_err() {
+        let _ = AudioBackend::pause(&mut backend);
+    }
+    // Se reinserta incluso en error: el backend parado conserva el clip y la
+    // ganancia para no perder el estado del deck entre peticiones.
+    map.insert(deck, backend);
+    result
 }
 
 fn snapshot_value(state: &AppState) -> Result<Value, String> {
@@ -588,8 +765,10 @@ mod tests {
     #[test]
     fn rejects_unknown_method_without_touching_state() {
         let state = AppState::new();
+        let backends = new_backends();
         let (response, pending_push) = handle_request(
             &state,
+            &backends,
             Request {
                 id: json!("9"),
                 method: "nope".into(),
@@ -604,10 +783,25 @@ mod tests {
 
     /// Petición -> (resultado, push) sin red; el push se comprueba como línea.
     fn call(state: &AppState, method: &str, params: Value) -> (Value, Option<String>) {
+        let backends = new_backends();
+        call_with_backends(state, &backends, method, params)
+    }
+
+    fn call_with_backends(
+        state: &AppState,
+        backends: &DeckBackends,
+        method: &str,
+        params: Value,
+    ) -> (Value, Option<String>) {
         handle_request(
             state,
+            backends,
             Request { id: json!("t"), method: method.to_string(), params },
         )
+    }
+
+    fn demo_path() -> String {
+        format!("{}/../../assets/audio/demo.wav", env!("CARGO_MANIFEST_DIR"))
     }
 
     #[test]
@@ -637,7 +831,8 @@ mod tests {
         let (cued, _) = call(&state, "cue", json!({ "deck": 1 }));
         assert_eq!(cued["result"]["decks"][0]["position_frames"], 0);
 
-        call(&state, "set_bpm", json!({ "deck": 1, "bpm": 130.0 })).0;
+        let (bpm, _) = call(&state, "set_bpm", json!({ "deck": 1, "bpm": 130.0 }));
+        assert_eq!(bpm["ok"], true);
         let (synced, _) = call(&state, "sync", json!({ "deck": 2 }));
         assert_eq!(synced["result"]["decks"][1]["bpm"], 130.0);
         assert_eq!(synced["result"]["decks"][0]["id"], 1);
@@ -664,5 +859,89 @@ mod tests {
         let (status, _) = call(&state, "status", json!({}));
         assert_eq!(status["result"]["decks"][0]["gain"], 1.0);
         assert_eq!(status["result"]["crossfader"], 0.5);
+    }
+
+    /// `library_load` decodifica el WAV real y lo deja dentro del backend del
+    /// deck, no solo en el snapshot del estado.
+    #[test]
+    fn library_load_decodes_and_loads_the_real_backend() {
+        let state = AppState::with_decks(2);
+        let backends = new_backends();
+        let path = demo_path();
+        let (response, push) = call_with_backends(
+            &state,
+            &backends,
+            "library_load",
+            json!({ "deck": 1, "path": path }),
+        );
+        assert_eq!(response["ok"], true, "{}", response["error"]);
+        assert_eq!(response["result"]["decks"][0]["track"], path);
+        assert!(push.unwrap().contains("state_changed"));
+
+        let map = backends.lock().unwrap();
+        let backend = map.get(&1).expect("backend del deck 1 creado");
+        let clip = backend.clip().expect("clip real cargado en el backend");
+        assert_eq!(clip.sample_rate, 44_100);
+        assert_eq!(clip.channels, 2);
+        assert_eq!(clip.frames(), 44_100 * 6);
+        // Sin dispositivo CPAL el clip sigue cargado, pero el estado no miente.
+        assert_eq!(
+            response["result"]["decks"][0]["playing"],
+            has_output_device()
+        );
+    }
+
+    #[test]
+    fn load_track_failure_does_not_claim_audio_is_playing() {
+        let state = AppState::with_decks(2);
+        let backends = new_backends();
+        let (response, push) = call_with_backends(
+            &state,
+            &backends,
+            "load_track",
+            json!({ "deck": 2, "path": "/tmp/juicy-bridge-archivo-inexistente.mp3" }),
+        );
+        assert_eq!(response["ok"], false);
+        assert!(response["error"].as_str().unwrap().contains("no se pudo cargar audio"));
+        assert!(push.is_none(), "un error no debe emitir push");
+
+        let (status, _) = call_with_backends(&state, &backends, "status", json!({}));
+        assert_eq!(status["result"]["decks"][1]["track"], Value::Null);
+        assert_eq!(status["result"]["decks"][1]["playing"], false);
+        assert!(backends.lock().unwrap().get(&2).is_none());
+    }
+
+    #[test]
+    fn controls_reach_the_real_backend() {
+        let state = AppState::with_decks(2);
+        let backends = new_backends();
+        let path = demo_path();
+        let (loaded, _) = call_with_backends(
+            &state,
+            &backends,
+            "library_load",
+            json!({ "deck": 1, "path": path }),
+        );
+        assert_eq!(loaded["ok"], true, "{}", loaded["error"]);
+
+        call_with_backends(&state, &backends, "set_gain", json!({ "deck": 1, "value": 0.25 }));
+        call_with_backends(&state, &backends, "cue", json!({ "deck": 1 }));
+        {
+            let map = backends.lock().unwrap();
+            let backend = map.get(&1).unwrap();
+            assert_eq!(backend.gain(), 0.25);
+            assert_eq!(backend.cursor(), 0);
+        }
+
+        // El alias de la UI mueve el mismo fader del backend real.
+        call_with_backends(&state, &backends, "set_volume", json!({ "deck": 1, "volume": 0.75 }));
+        assert_eq!(backends.lock().unwrap().get(&1).unwrap().gain(), 0.75);
+
+        if has_output_device() {
+            call_with_backends(&state, &backends, "pause", json!({ "deck": 1 }));
+            assert!(!backends.lock().unwrap().get(&1).unwrap().is_playing());
+            call_with_backends(&state, &backends, "play", json!({ "deck": 1 }));
+            assert!(backends.lock().unwrap().get(&1).unwrap().is_playing());
+        }
     }
 }

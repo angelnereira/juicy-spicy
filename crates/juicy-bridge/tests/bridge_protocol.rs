@@ -8,7 +8,19 @@ use juicy_core::AppState;
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Write};
 use std::net::{TcpListener, TcpStream};
+use std::path::PathBuf;
 use std::time::Duration;
+
+/// WAV real del repositorio: `load_track` decodifica el archivo y carga audio.
+fn demo_path() -> String {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .join("assets/audio/demo.wav")
+        .canonicalize()
+        .expect("demo.wav del repositorio")
+        .to_string_lossy()
+        .into_owned()
+}
 
 /// Daemon de prueba con dos decks, igual que `juicy-bridge --demo`.
 fn start_daemon() -> String {
@@ -118,19 +130,44 @@ fn play_and_pause_toggle_playing() {
 }
 
 #[test]
-fn load_track_updates_the_deck() {
+fn load_track_decodes_real_audio_and_updates_the_deck() {
     let addr = start_daemon();
     let mut client = connect(&addr);
+    let path = demo_path();
     let response = send(
         &mut client,
         json!({
             "id": "6",
             "method": "load_track",
-            "params": { "deck": 1, "path": "/tmp/demo.wav" }
+            "params": { "deck": 1, "path": path }
         }),
     );
-    assert_eq!(response["ok"], true);
-    assert_eq!(response["result"]["decks"][0]["track"], "/tmp/demo.wav");
+    assert_eq!(response["ok"], true, "{}", response["error"]);
+    assert_eq!(response["result"]["decks"][0]["track"], path);
+    assert_eq!(response["result"]["decks"][0]["playing"], juicy_audio::has_output_device());
+}
+
+#[test]
+fn load_track_rejects_a_missing_mp3_without_faking_playback() {
+    let addr = start_daemon();
+    let mut client = connect(&addr);
+    let response = send(
+        &mut client,
+        json!({
+            "id": "6b",
+            "method": "load_track",
+            "params": {
+                "deck": 1,
+                "path": "/tmp/juicy-bridge-archivo-inexistente.mp3"
+            }
+        }),
+    );
+    assert_eq!(response["ok"], false);
+    assert!(response["error"].as_str().unwrap().contains("no se pudo cargar audio"));
+
+    let status = send(&mut client, json!({ "id": "6c", "method": "status" }));
+    assert_eq!(status["result"]["decks"][0]["track"], Value::Null);
+    assert_eq!(status["result"]["decks"][0]["playing"], false);
 }
 
 #[test]
