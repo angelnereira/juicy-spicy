@@ -4,8 +4,10 @@ import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:juicy_spicy/app.dart';
 import 'package:juicy_spicy/features/decks/deck_page.dart';
+import 'package:juicy_spicy/features/effects/effects_page.dart';
 import 'package:juicy_spicy/features/library/local_library_page.dart';
 import 'package:juicy_spicy/features/library/ytmusic_page.dart';
+import 'package:juicy_spicy/features/mixxx/mixxx_bar.dart';
 import 'package:juicy_spicy/features/projects/projects_page.dart';
 import 'package:juicy_spicy/features/settings/settings_page.dart';
 import 'package:juicy_spicy/services/bridge.dart';
@@ -305,6 +307,222 @@ void main() {
     expect(calls.single.params?['path'], kDefaultProjectPath);
     semantics.dispose();
   });
+
+  testWidgets('la barra Mixxx expone pestañas, REC, ON AIR y SETTINGS',
+      (tester) async {
+    final semantics = tester.ensureSemantics();
+    final fake = FakeBridge(state: snapshot());
+    await tester.pumpWidget(JuicyApp(bridge: fake));
+    await tester.pumpAndSettle();
+
+    for (final tab in kMixxxTabs) {
+      expect(find.bySemanticsLabel('tab-$tab'), findsOneWidget);
+    }
+    expect(find.bySemanticsLabel('record-toggle'), findsOneWidget);
+    expect(find.bySemanticsLabel('on-air'), findsOneWidget);
+    expect(find.bySemanticsLabel('settings-menu'), findsOneWidget);
+    expect(find.bySemanticsLabel('mixxx-clock'), findsOneWidget);
+    expect(find.bySemanticsLabel('mixxx-cpu'), findsOneWidget);
+    expect(find.text('juicy-spicy'), findsOneWidget);
+    expect(find.bySemanticsLabel('library-search'), findsOneWidget);
+    semantics.dispose();
+  });
+
+  testWidgets('BIG LIBRARY, EFFECTS, SAMPLES y MIC/AUX abren sus vistas',
+      (tester) async {
+    final fake = FakeBridge(state: snapshot());
+    await tester.pumpWidget(JuicyApp(bridge: fake));
+    await tester.pumpAndSettle();
+
+    Future<void> open(String tab) async {
+      final finder = find.byKey(Key('tab-$tab'));
+      await tester.ensureVisible(finder);
+      await tester.pumpAndSettle();
+      await tester.tap(finder);
+      await tester.pumpAndSettle();
+    }
+
+    await open('EFFECTS');
+    expect(find.bySemanticsLabel('fx-1'), findsOneWidget);
+    expect(find.bySemanticsLabel('fx-2'), findsOneWidget);
+
+    await open('SAMPLES');
+    for (var n = 1; n <= 8; n++) {
+      expect(find.byKey(Key('sample-$n')), findsOneWidget);
+    }
+
+    await open('MIC/AUX');
+    expect(find.byKey(const Key('mic-gain')), findsOneWidget);
+    expect(find.byKey(const Key('aux-gain')), findsOneWidget);
+
+    await open('BIG LIBRARY');
+    expect(find.bySemanticsLabel('library-search'), findsOneWidget);
+    expect(find.byKey(const Key('library-panel')), findsOneWidget);
+
+    await open('4 DECKS');
+    for (final id in const <int>[1, 2, 3, 4]) {
+      expect(find.byKey(Key('deck-$id-play')), findsOneWidget);
+    }
+  });
+
+  testWidgets('SETTINGS conserva accesibles las páginas funcionales previas',
+      (tester) async {
+    final fake = FakeBridge(state: snapshot());
+    await tester.pumpWidget(JuicyApp(bridge: fake));
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.byKey(const Key('settings-menu')));
+    await tester.pumpAndSettle();
+    expect(find.text('Ajustes'), findsOneWidget);
+    await tester.tap(find.text('Ajustes'));
+    await tester.pumpAndSettle();
+    expect(find.byKey(const Key('settings-save')), findsOneWidget);
+    expect(fake.methods, contains('settings_get'));
+
+    await tester.tap(find.byKey(const Key('settings-menu')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('IA'));
+    await tester.pumpAndSettle();
+    expect(find.byKey(const Key('ai-bridge-summary')), findsOneWidget);
+
+    await tester.tap(find.byKey(const Key('settings-menu')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Proyectos'));
+    await tester.pumpAndSettle();
+    expect(find.byKey(const Key('project-open')), findsOneWidget);
+  });
+
+  testWidgets('los hotcues de cada deck envían hotcue con deck y n',
+      (tester) async {
+    final semantics = tester.ensureSemantics();
+    final fake = FakeBridge(state: snapshot());
+    await tester.pumpWidget(wrap(DeckPage(bridge: fake)));
+    await tester.pumpAndSettle();
+
+    expect(find.bySemanticsLabel('hotcue-1-5'), findsOneWidget);
+    expect(find.bySemanticsLabel('hotcue-2-8'), findsOneWidget);
+
+    for (final target in const <(int, int)>[(1, 5), (2, 8)]) {
+      final finder = find.byKey(Key('hotcue-${target.$1}-${target.$2}'));
+      await tester.ensureVisible(finder);
+      await tester.pumpAndSettle();
+      await tester.tap(finder);
+      await tester.pumpAndSettle();
+    }
+
+    final calls = fake.callsTo('hotcue');
+    expect(calls, hasLength(2));
+    expect(calls[0].params, <String, dynamic>{'deck': 1, 'n': 5});
+    expect(calls[1].params, <String, dynamic>{'deck': 2, 'n': 8});
+    semantics.dispose();
+  });
+
+  testWidgets('los loops de cada deck envían loop con deck y beats',
+      (tester) async {
+    final semantics = tester.ensureSemantics();
+    final fake = FakeBridge(state: snapshot());
+    await tester.pumpWidget(wrap(DeckPage(bridge: fake)));
+    await tester.pumpAndSettle();
+
+    expect(find.bySemanticsLabel('loop-1'), findsOneWidget);
+    expect(find.bySemanticsLabel('loop-2'), findsOneWidget);
+    expect(find.bySemanticsLabel('loop-1-4'), findsOneWidget);
+    expect(find.bySemanticsLabel('loop-2-8'), findsOneWidget);
+
+    for (final target in const <(int, int)>[(1, 4), (2, 8)]) {
+      final finder = find.byKey(Key('loop-${target.$1}-${target.$2}'));
+      await tester.ensureVisible(finder);
+      await tester.pumpAndSettle();
+      await tester.tap(finder);
+      await tester.pumpAndSettle();
+    }
+
+    final calls = fake.callsTo('loop');
+    expect(calls, hasLength(2));
+    expect(calls[0].params, <String, dynamic>{'deck': 1, 'beats': 4});
+    expect(calls[1].params, <String, dynamic>{'deck': 2, 'beats': 8});
+    semantics.dispose();
+  });
+
+  testWidgets('FX 1 y FX 2 envían set_effect con unit, effect y on',
+      (tester) async {
+    final semantics = tester.ensureSemantics();
+    final fake = FakeBridge();
+    await tester.pumpWidget(wrap(EffectsPage(bridge: fake)));
+    await tester.pumpAndSettle();
+
+    expect(find.bySemanticsLabel('fx-1'), findsOneWidget);
+    expect(find.bySemanticsLabel('fx-2'), findsOneWidget);
+    await tester.tap(find.byKey(const Key('fx-1-toggle')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const Key('fx-2-toggle')));
+    await tester.pumpAndSettle();
+
+    final calls = fake.callsTo('set_effect');
+    expect(calls, hasLength(2));
+    expect(calls[0].params, <String, dynamic>{
+      'unit': 1,
+      'effect': 'flanger',
+      'on': true,
+    });
+    expect(calls[1].params, <String, dynamic>{
+      'unit': 2,
+      'effect': 'echo',
+      'on': true,
+    });
+    semantics.dispose();
+  });
+
+  testWidgets('REC envía record_start y record_stop por el bridge',
+      (tester) async {
+    final fake = FakeBridge();
+    await tester.pumpWidget(JuicyApp(bridge: fake));
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.byKey(const Key('record-toggle')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const Key('record-toggle')));
+    await tester.pumpAndSettle();
+
+    expect(fake.methods, contains('record_start'));
+    expect(fake.methods, contains('record_stop'));
+  });
+
+  testWidgets('library-search filtra la tabla de pistas', (tester) async {
+    final semantics = tester.ensureSemantics();
+    final fake = FakeBridge(state: snapshot());
+    await tester.pumpWidget(wrap(DeckPage(bridge: fake)));
+    await tester.pumpAndSettle();
+
+    expect(find.bySemanticsLabel('library-search'), findsOneWidget);
+    expect(find.byKey(const Key('library-track-3')), findsOneWidget);
+
+    await tester.enterText(
+      find.byKey(const Key('library-search')),
+      'Rakatakata',
+    );
+    await tester.pumpAndSettle();
+
+    expect(find.byKey(const Key('library-track-1')), findsOneWidget);
+    expect(find.byKey(const Key('library-track-2')), findsNothing);
+    semantics.dispose();
+  });
+
+  testWidgets('un daemon sin hotcue degrada sin lanzar excepciones',
+      (tester) async {
+    final fake = _UnsupportedHotcueBridge();
+    await tester.pumpWidget(wrap(DeckPage(bridge: fake)));
+    await tester.pumpAndSettle();
+
+    final finder = find.byKey(const Key('hotcue-1-1'));
+    await tester.ensureVisible(finder);
+    await tester.pumpAndSettle();
+    await tester.tap(finder);
+    await tester.pumpAndSettle();
+
+    expect(fake.callsTo('hotcue'), hasLength(1));
+    expect(find.byKey(const Key('mixer-notice')), findsOneWidget);
+  });
 }
 
 /// Doble que reproduce el BridgeException del daemon sin OAuth.
@@ -317,5 +535,22 @@ class _ThrowingYtBridge implements YtMusicBridge {
     Map<String, dynamic> params = const <String, dynamic>{},
   ]) async {
     throw Exception('importación falló: sin token');
+  }
+}
+
+/// Doble que simula un daemon anterior a `hotcue` para probar la degradación.
+class _UnsupportedHotcueBridge extends FakeBridge {
+  _UnsupportedHotcueBridge() : super(state: snapshot());
+
+  @override
+  Future<Map<String, dynamic>> send(
+    String method, [
+    Map<String, dynamic>? params,
+  ]) async {
+    if (method == 'hotcue') {
+      calls.add((method: method, params: params));
+      throw Exception('metodo no disponible en el daemon');
+    }
+    return super.send(method, params);
   }
 }

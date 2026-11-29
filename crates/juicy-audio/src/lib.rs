@@ -7,19 +7,29 @@
 //! anterior, aunque ya no está limitado a WAV PCM16.
 //!
 //! El callback de salida no adquiere cerrojos: el clip se captura en un `Arc`
-//! inmutable y el cursor, el estado de reproducción y la ganancia son atómicos.
-//! `load` reconstruye el stream cuando hace falta, de modo que el callback
-//! nunca necesita bloquear para ver un clip nuevo.
+//! inmutable y el cursor, el estado de reproducción, la ganancia, el filtro,
+//! el loop y el destino de grabación son atómicos. `load` reconstruye el stream
+//! cuando hace falta, de modo que el callback nunca necesita bloquear para ver
+//! un clip nuevo.
+//!
+//! Efectos: `filter` es un one-pole LP/HP real aplicado por canal en el
+//! callback. `echo`, `reverb` y `flanger` son estado + atenuación simple
+//! (alcance M3 documentado): no simulan colas ni modulación, solo atenúan la
+//! señal para que el control sea audible y verificable sin DSP adicional.
+
+pub mod recorder;
+
+pub use recorder::{MasterRecorder, MAX_SLOTS, RING_FRAMES};
 
 use std::fs::File;
 use std::io::{Cursor, Read};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{Device, FromSample, Sample, SampleFormat, Stream, StreamConfig};
-use juicy_core::{AudioBackend, AudioConfig};
+use juicy_core::{AudioBackend, AudioConfig, FilterMode};
 use symphonia::core::codecs::audio::AudioDecoderOptions;
 use symphonia::core::errors::Error as SymphoniaError;
 use symphonia::core::formats::{FormatOptions, TrackType};
@@ -181,6 +191,27 @@ impl AudioClip {
     }
 }
 
+/// Estado del filtro one-pole compartido con el callback. `mode`: 0 = off,
+/// 1 = low-pass, 2 = high-pass. Cada canal guarda su memoria (`y`, `x_prev`).
+#[derive(Clone)]
+struct FilterState {
+    mode: Arc<AtomicU8>,
+    alpha_bits: Arc<AtomicU32>,
+    y: [Arc<AtomicU32>; 2],
+    x_prev: [Arc<AtomicU32>; 2],
+}
+
+impl Default for FilterState {
+    fn default() -> Self {
+        Self {
+            mode: Arc::new(AtomicU8::new(0)),
+            alpha_bits: Arc::new(AtomicU32::new(1.0f32.to_bits())),
+            y: std::array::from_fn(|_| Arc::new(AtomicU32::new(0))),
+            x_prev: std::array::from_fn(|_| Arc::new(AtomicU32::new(0))),
+        }
+    }
+}
+
 /// Estado compartido con el callback: solo `Arc`s y atómicos.
 #[derive(Clone)]
 struct Playback {
@@ -188,9 +219,16 @@ struct Playback {
     cursor: Arc<AtomicUsize>,
     playing: Arc<AtomicBool>,
     gain_bits: Arc<AtomicU32>,
+    attenuation_bits: Arc<AtomicU32>,
+    filter: FilterState,
+    loop_on: Arc<AtomicBool>,
+    loop_start: Arc<AtomicUsize>,
+    loop_end: Arc<AtomicUsize>,
+    recorder_ref: Arc<Mutex<Option<(Arc<MasterRecorder>, usize)>>>,
 }
 
 /// Llena `data` con el clip en bucle. Sin cerrojos; solo atómicos.
+/// Aplica filtro, atenuación de FX, loop y envía la mezcla al grabador.
 fn fill<S>(data: &mut [S], playback: &Option<Playback>, channels: usize, sample_rate: u32)
 where
     S: Sample + FromSample<f32>,
@@ -208,22 +246,63 @@ where
     if frames == 0 || channels == 0 || clip.sample_rate == 0 || sample_rate == 0 {
         return;
     }
-    let gain = f32::from_bits(pb.gain_bits.load(Ordering::Relaxed));
+    let gain = f32::from_bits(pb.gain_bits.load(Ordering::Relaxed))
+        * f32::from_bits(pb.attenuation_bits.load(Ordering::Relaxed));
     let ratio = clip.sample_rate as f64 / sample_rate as f64;
     let mut cursor = pb.cursor.load(Ordering::Relaxed);
+    let loop_on = pb.loop_on.load(Ordering::Acquire);
+    let loop_start = pb.loop_start.load(Ordering::Relaxed);
+    let loop_end = pb.loop_end.load(Ordering::Relaxed);
+    let loop_valid = loop_on && loop_start < loop_end && loop_end <= frames;
+    let mode = pb.filter.mode.load(Ordering::Relaxed);
+    let alpha = f32::from_bits(pb.filter.alpha_bits.load(Ordering::Relaxed));
 
     for frame in data.chunks_mut(channels) {
         let position = (cursor as f64 * ratio) % frames as f64;
         let first = position as usize;
         let second = (first + 1) % frames;
         let frac = (position - position.floor()) as f32;
+        let mut master = [0.0f32; 2];
         for (channel, out) in frame.iter_mut().enumerate() {
             let source = if clip_channels == 1 { 0 } else { channel.min(clip_channels - 1) };
             let a = clip.samples[first * clip_channels + source];
             let b = clip.samples[second * clip_channels + source];
-            *out = S::from_sample((a + (b - a) * frac) * gain);
+            let mut value = a + (b - a) * frac;
+            // Filtro one-pole: LP y += a(x-y); HP y = a(y+x-x_prev).
+            if channel < 2 && mode != 0 {
+                let mut y = f32::from_bits(pb.filter.y[channel].load(Ordering::Relaxed));
+                let previous = f32::from_bits(pb.filter.x_prev[channel].load(Ordering::Relaxed));
+                y = if mode == 1 {
+                    // LP: y += a·(x-y), a = dt/(RC+dt) (pequeño para cutoff bajo).
+                    y + alpha * (value - y)
+                } else {
+                    // HP: y = (1-a)·(y+x-x_prev); (1-a) = RC/(RC+dt).
+                    (1.0 - alpha) * (y + value - previous)
+                };
+                pb.filter.y[channel].store(y.to_bits(), Ordering::Relaxed);
+                pb.filter.x_prev[channel].store(value.to_bits(), Ordering::Relaxed);
+                value = y;
+            }
+            value *= gain;
+            if channel < 2 {
+                master[channel] = value;
+            }
+            *out = S::from_sample(value);
+        }
+        if channels == 1 {
+            master[1] = master[0];
+        }
+        // try_lock: el callback nunca bloquea; si el productor está cambiando
+        // el destino en este instante, ese cuadro simplemente no se graba.
+        if let Ok(guard) = pb.recorder_ref.try_lock() {
+            if let Some((recorder, slot)) = guard.as_ref() {
+                recorder.push_frame(*slot, master);
+            }
         }
         cursor = (cursor + 1) % frames;
+        if loop_valid && cursor >= loop_end {
+            cursor = loop_start;
+        }
     }
     pb.cursor.store(cursor, Ordering::Relaxed);
 }
@@ -251,6 +330,12 @@ pub struct CpalBackend {
     cursor: Arc<AtomicUsize>,
     playing: Arc<AtomicBool>,
     gain_bits: Arc<AtomicU32>,
+    attenuation_bits: Arc<AtomicU32>,
+    filter: FilterState,
+    loop_on: Arc<AtomicBool>,
+    loop_start: Arc<AtomicUsize>,
+    loop_end: Arc<AtomicUsize>,
+    recorder_ref: Arc<Mutex<Option<(Arc<MasterRecorder>, usize)>>>,
 }
 
 impl Default for CpalBackend {
@@ -272,6 +357,12 @@ impl CpalBackend {
             cursor: Arc::new(AtomicUsize::new(0)),
             playing: Arc::new(AtomicBool::new(false)),
             gain_bits: Arc::new(AtomicU32::new(1.0f32.to_bits())),
+            attenuation_bits: Arc::new(AtomicU32::new(1.0f32.to_bits())),
+            filter: FilterState::default(),
+            loop_on: Arc::new(AtomicBool::new(false)),
+            loop_start: Arc::new(AtomicUsize::new(0)),
+            loop_end: Arc::new(AtomicUsize::new(0)),
+            recorder_ref: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -281,6 +372,12 @@ impl CpalBackend {
             cursor: Arc::clone(&self.cursor),
             playing: Arc::clone(&self.playing),
             gain_bits: Arc::clone(&self.gain_bits),
+            attenuation_bits: Arc::clone(&self.attenuation_bits),
+            filter: self.filter.clone(),
+            loop_on: Arc::clone(&self.loop_on),
+            loop_start: Arc::clone(&self.loop_start),
+            loop_end: Arc::clone(&self.loop_end),
+            recorder_ref: Arc::clone(&self.recorder_ref),
         })
     }
 
@@ -413,6 +510,90 @@ impl CpalBackend {
     pub fn wav(&self) -> Option<&WavData> {
         self.clip()
     }
+
+    /// Sample_rate del stream abierto (o el de configuración, o 44100).
+    pub fn sample_rate(&self) -> u32 {
+        self.stream_config
+            .as_ref()
+            .map(|config| config.sample_rate.0)
+            .or_else(|| self.config.as_ref().map(|config| config.sample_rate))
+            .filter(|rate| *rate > 0)
+            .unwrap_or(44_100)
+    }
+
+    /// Configura el filtro one-pole del deck. `None` lo desactiva y limpia su
+    /// memoria; `value` es un cutoff normalizado `[0, 1]` → 20 Hz..20 kHz.
+    pub fn set_filter(&self, mode: Option<FilterMode>, value: f64) {
+        let (code, alpha) = match mode {
+            None => (0u8, 1.0f32),
+            Some(filter_mode) => {
+                let normalized = if value.is_finite() { value.clamp(0.0, 1.0) } else { 0.5 };
+                let cutoff = 20.0 * 1_000.0f64.powf(normalized);
+                let rc = 1.0 / (std::f64::consts::TAU * cutoff);
+                let dt = 1.0 / f64::from(self.sample_rate().max(1));
+                // Guardamos el coeficiente LP; el HP usa su complemento.
+                let coefficient = (dt / (rc + dt)) as f32;
+                let code = if filter_mode == FilterMode::Lp { 1 } else { 2 };
+                (code, coefficient)
+            }
+        };
+        if code != self.filter.mode.load(Ordering::SeqCst) {
+            for channel in 0..2 {
+                self.filter.y[channel].store(0, Ordering::SeqCst);
+                self.filter.x_prev[channel].store(0, Ordering::SeqCst);
+            }
+        }
+        self.filter.alpha_bits.store(alpha.to_bits(), Ordering::SeqCst);
+        self.filter.mode.store(code, Ordering::SeqCst);
+    }
+
+    /// Atenuación simple usada por `echo`/`reverb`/`flanger` (alcance M3).
+    pub fn set_attenuation(&self, value: f64) {
+        let attenuation = if value.is_finite() { value.clamp(0.0, 1.0) as f32 } else { 1.0 };
+        self.attenuation_bits.store(attenuation.to_bits(), Ordering::SeqCst);
+    }
+
+    /// Define el rango de loop en cuadros del dispositivo y lo activa.
+    pub fn set_loop(&self, start: usize, end: usize) {
+        self.loop_start.store(start, Ordering::SeqCst);
+        self.loop_end.store(end, Ordering::SeqCst);
+        self.loop_on.store(true, Ordering::Release);
+    }
+
+    /// Desactiva el loop sin mover el cursor.
+    pub fn clear_loop(&self) {
+        self.loop_on.store(false, Ordering::Release);
+    }
+
+    /// `true` si el deck tiene un loop activo.
+    pub fn loop_active(&self) -> bool {
+        self.loop_on.load(Ordering::Acquire)
+    }
+
+    /// Asocia este deck a un slot del grabador master (slot = deck - 1).
+    /// Reconstruye el stream para que el callback vea el nuevo destino.
+    pub fn attach_recorder(
+        &mut self,
+        recorder: Arc<MasterRecorder>,
+        slot: usize,
+    ) -> Result<(), String> {
+        if slot >= MAX_SLOTS {
+            return Err(format!("slot de grabación fuera de rango: {slot}"));
+        }
+        // Sin rebuild: el callback lee esta referencia con try_lock.
+        if let Ok(mut guard) = self.recorder_ref.lock() {
+            *guard = Some((recorder, slot));
+        }
+        Ok(())
+    }
+
+    /// Deja de enviar este deck al grabador (no afecta a la salida).
+    pub fn detach_recorder(&mut self) -> Result<(), String> {
+        if let Ok(mut guard) = self.recorder_ref.lock() {
+            *guard = None;
+        }
+        Ok(())
+    }
 }
 
 impl AudioBackend for CpalBackend {
@@ -466,6 +647,7 @@ impl AudioBackend for CpalBackend {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
     use std::path::PathBuf;
 
     fn demo_path() -> String {
@@ -478,6 +660,12 @@ mod tests {
             cursor: Arc::new(AtomicUsize::new(0)),
             playing: Arc::new(AtomicBool::new(true)),
             gain_bits: Arc::new(AtomicU32::new(0.5f32.to_bits())),
+            attenuation_bits: Arc::new(AtomicU32::new(1.0f32.to_bits())),
+            filter: FilterState::default(),
+            loop_on: Arc::new(AtomicBool::new(false)),
+            loop_start: Arc::new(AtomicUsize::new(0)),
+            loop_end: Arc::new(AtomicUsize::new(0)),
+            recorder_ref: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -643,5 +831,94 @@ mod tests {
         assert!(clip.channels >= 1, "{path:?}");
         assert!(!clip.samples.is_empty(), "{path:?}");
         assert!(clip.duration_seconds() > 0.0, "{path:?}");
+    }
+
+    #[test]
+    fn one_pole_filter_reacts_to_the_control_value() {
+        let mut backend = CpalBackend::new();
+        let clip = AudioClip {
+            sample_rate: 44_100,
+            channels: 1,
+            samples: vec![1.0, -1.0].repeat(64),
+        };
+        backend.load(clip).unwrap();
+
+        // LP con cutoff mínimo casi elimina una señal alterna (ruido HF).
+        backend.set_filter(Some(FilterMode::Lp), 0.0);
+        let pb = backend.playback_snapshot().unwrap();
+        pb.playing.store(true, Ordering::SeqCst);
+        let mut low = vec![0.0f32; 2_048];
+        fill(&mut low, &Some(pb), 1, 44_100);
+        assert!(low[2_047].abs() < 0.1, "LP debería atenuar HF: {}", low[2_047]);
+
+        // HP con cutoff máximo deja pasar la alterna tras el transitorio.
+        backend.set_filter(Some(FilterMode::Hp), 1.0);
+        let pb = backend.playback_snapshot().unwrap();
+        pb.playing.store(true, Ordering::SeqCst);
+        let mut high = vec![0.0f32; 2_048];
+        fill(&mut high, &Some(pb), 1, 44_100);
+        assert!(high[2_047].abs() > 0.3, "HP debería pasar HF: {}", high[2_047]);
+
+        backend.set_filter(None, 0.0);
+        let pb = backend.playback_snapshot().unwrap();
+        assert_eq!(pb.filter.mode.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn loop_wraps_the_playback_cursor() {
+        let clip = AudioClip {
+            sample_rate: 44_100,
+            channels: 1,
+            samples: vec![0.25, 0.5, 0.75, 1.0],
+        };
+        let mut backend = CpalBackend::new();
+        backend.load(clip).unwrap();
+        backend.set_loop(1, 3);
+
+        let pb = backend.playback_snapshot().unwrap();
+        pb.playing.store(true, Ordering::SeqCst);
+        let mut buffer = [0.0f32; 8];
+        fill(&mut buffer, &Some(pb.clone()), 1, 44_100);
+        assert_eq!(pb.cursor.load(Ordering::SeqCst), 2, "debe repetir 1→2→1→2");
+        assert_eq!(buffer[0], 0.25, "el loop respeta la ganancia del backend");
+        backend.clear_loop();
+        assert!(!backend.loop_active());
+    }
+
+    #[test]
+    fn callback_writes_the_master_mix_without_blocking() {
+        let dir = std::env::temp_dir().join(format!(
+            "juicy-audio-master-{}",
+            std::process::id()
+        ));
+        let _ = fs::create_dir_all(&dir);
+        let path = dir.join("master.wav");
+        let _ = fs::remove_file(&path);
+        let recorder = Arc::new(MasterRecorder::new());
+        let started = recorder.start(&path, 44_100, &[1]).unwrap();
+        assert_eq!(started, path);
+
+        let mut backend = CpalBackend::new();
+        backend.load(AudioClip {
+            sample_rate: 44_100,
+            channels: 2,
+            samples: vec![0.5, -0.5, 0.5, -0.5],
+        })
+        .unwrap();
+        backend.set_gain(1.0);
+        backend.attach_recorder(Arc::clone(&recorder), 0).unwrap();
+        let pb = backend.playback_snapshot().unwrap();
+        pb.playing.store(true, Ordering::SeqCst);
+        let mut buffer = [0.0f32; 16]; // 8 cuadros estereo
+        fill(&mut buffer, &Some(pb), 2, 44_100);
+        let stopped = recorder.stop().unwrap();
+        assert_eq!(stopped, path);
+        assert_eq!(recorder.dropped_frames(), 0);
+
+        let mut reader = hound::WavReader::open(&stopped).unwrap();
+        let samples: Vec<i16> = reader.samples::<i16>().collect::<Result<_, _>>().unwrap();
+        assert_eq!(samples.len(), 16);
+        assert_eq!(samples[0], 16_384, "0.5 * 32767 redondeado");
+        let _ = fs::remove_dir_all(&dir);
     }
 }

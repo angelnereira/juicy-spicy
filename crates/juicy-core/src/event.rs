@@ -1,6 +1,6 @@
 use std::sync::{Arc, Mutex};
 
-use crate::state::EqBand;
+use crate::state::{EffectState, EqBand, LoopState};
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Event {
@@ -18,6 +18,16 @@ pub enum Event {
     DeckCued { deck: u8, position_frames: u64 },
     /// `sync`: el BPM del deck se igualó al del otro deck.
     DeckSynced { deck: u8, bpm: f64 },
+    /// Cursor del deck movido por hotcue/loop/sync.
+    DeckPositionChanged { deck: u8, position_frames: u64 },
+    /// Hotcue guardado (`Some`) o liberado (`None`).
+    HotcueChanged { deck: u8, n: u8, position: Option<u64> },
+    /// Loop creado/reactivado (`Some`) o salido (`None`).
+    LoopChanged { deck: u8, loop_range: Option<LoopState> },
+    /// Unidad FX (1 o 2) configurada o limpiada.
+    EffectChanged { unit: u8, state: EffectState },
+    /// Grabación del master iniciada/detenida.
+    RecordingChanged { active: bool, path: Option<String> },
     /// Preferencias persistentes actualizadas.
     SettingsChanged { settings: crate::Settings },
     ControllerConnected { name: String },

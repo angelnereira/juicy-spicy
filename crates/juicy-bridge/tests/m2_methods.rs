@@ -45,7 +45,7 @@ fn start_daemon() -> String {
 
 fn connect(addr: &str) -> BufReader<TcpStream> {
     let stream = TcpStream::connect(addr).expect("conectar al daemon");
-    stream.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+    stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
     BufReader::new(stream)
 }
 

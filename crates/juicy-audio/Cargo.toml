@@ -9,6 +9,8 @@ authors.workspace = true
 [dependencies]
 juicy-core = { path = "../juicy-core" }
 cpal = "0.15.3"
+# Escritor del master a WAV PCM16 (nombre seguro y archivo 0600).
+hound = "3.5.1"
 # `mp3` y `isomp4` NO están en los features por defecto de Symphonia 0.6:
 # hay que pedirlos explícitamente, junto con el contenedor/códec de cada
 # extensión que expone `SUPPORTED_EXTENSIONS`.

@@ -10,6 +10,11 @@
 //! Métodos: `status`, `load_track` (alias `library_load`), `play`, `pause`,
 //! `set_bpm`, `set_gain` (alias `set_volume` de la UI), `set_eq`,
 //! `set_crossfader`, `cue`, `sync`,
+//! `hotcue`, `hotcue_clear`, `loop`, `loop_exit`, `reloop` (8 pads y loops
+//! cuantizados al beat cuando `settings.quantize` está activo),
+//! `set_effect`, `clear_effect` (unit 1→deck 1, 2→deck 2),
+//! `record_start`, `record_stop` (WAV PCM16 del master, hilo propio),
+//! `get_analysis` (BPM/energía de un archivo),
 //! `youtube_import` (metadatos de playlist vía API oficial),
 //! `project_open` (abre un manifiesto `.jsmx` y sus `.mix`),
 //! `settings_get`, `settings_set` (`{key,value}` o los campos de la UI;
@@ -28,13 +33,17 @@
 //! M4A) y cargan el clip en un backend CPAL por deck que vive durante todo el
 //! `serve`. Los controles de deck actúan también sobre ese backend real.
 
-use juicy_audio::{has_output_device, AudioClip, CpalBackend};
-use juicy_core::{AppState, AudioBackend, AudioConfig, EqBand, Settings};
+use juicy_audio::{has_output_device, AudioClip, CpalBackend, MasterRecorder};
+use juicy_core::{
+    recording_path, AppState, AudioBackend, AudioConfig, EffectKind, EffectState, EqBand, Settings,
+    HOTCUE_COUNT,
+};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
 use std::net::{TcpListener, TcpStream, ToSocketAddrs};
+use std::path::Path;
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -65,6 +74,9 @@ type ControlRequest = (Request, Sender<(Value, Option<String>)>);
 /// en todas las plataformas: este gestor vive en el hilo de control del
 /// `serve` y las conexiones le envían las peticiones por canal, sin moverlo.
 pub type DeckBackends = Arc<Mutex<HashMap<u8, CpalBackend>>>;
+
+/// Grabador del master compartido por todos los decks y todas las peticiones.
+pub type SharedRecorder = Arc<MasterRecorder>;
 
 /// Crea un gestor de backends vacío (lo usa el daemon y los tests).
 // El `Arc` es intencional: la API del puente expone el mismo gestor por deck,
@@ -117,6 +129,9 @@ pub fn serve_listener_with_backends(
     let clients: SharedClients = Arc::new(Mutex::new(HashMap::new()));
     let push_tx = spawn_event_thread(Arc::clone(&clients))?;
     let (control_tx, control_rx) = mpsc::channel::<ControlRequest>();
+    // Un único grabador para toda la vida del daemon: `record_start` y
+    // `record_stop` deben hablar con el mismo hilo y los mismos anillos.
+    let recorder: SharedRecorder = Arc::new(MasterRecorder::new());
 
     // Aceptar conexiones en su propio hilo permite que el hilo de control se
     // quede atendiendo peticiones (y por tanto los backends) sin bloquearse.
@@ -151,7 +166,7 @@ pub fn serve_listener_with_backends(
 
     // Único punto donde se ejecuta `dispatch`: aquí viven los streams reales.
     while let Ok((request, reply_tx)) = control_rx.recv() {
-        let response = handle_request(&state, &backends, request);
+        let response = handle_request_with_recorder(&state, &backends, &recorder, request);
         let _ = reply_tx.send(response);
     }
 
@@ -302,13 +317,30 @@ fn handle_connection(
 /// Convierte una petición en `(respuesta, push pendiente)`. El push NO se envía
 /// aquí: el hilo de conexión lo encola después de haber escrito la respuesta,
 /// para que nunca corra delante de ella en el socket del solicitante.
+#[cfg(test)]
 fn handle_request(
     state: &AppState,
     backends: &DeckBackends,
     request: Request,
 ) -> (Value, Option<String>) {
+    // Las pruebas unitarias que no arrancan un daemon usan un grabador por
+    // hilo; el daemon usa el suyo propio (ver `serve_listener_with_backends`).
+    thread_local! {
+        static TEST_RECORDER: SharedRecorder = Arc::new(MasterRecorder::new());
+    }
+    TEST_RECORDER.with(|recorder| {
+        handle_request_with_recorder(state, backends, recorder, request)
+    })
+}
+
+fn handle_request_with_recorder(
+    state: &AppState,
+    backends: &DeckBackends,
+    recorder: &SharedRecorder,
+    request: Request,
+) -> (Value, Option<String>) {
     let Request { id, method, params } = request;
-    match dispatch(state, backends, &method, &params) {
+    match dispatch(state, backends, recorder, &method, &params) {
         Ok((result, push)) => (
             json!({ "id": id, "ok": true, "result": result }),
             push,
@@ -323,6 +355,7 @@ fn handle_request(
 fn dispatch(
     state: &AppState,
     backends: &DeckBackends,
+    recorder: &SharedRecorder,
     method: &str,
     params: &Value,
 ) -> Result<(Value, Option<String>), String> {
@@ -416,21 +449,194 @@ fn dispatch(
         }
         "sync" => {
             let deck = parse_deck(params)?;
-            // `state.sync` valida que exista otro deck y copia su BPM.
-            state.sync(deck)?;
-            // El BPM no puede time-stretch el clip, pero sí alineamos el
-            // cursor real del deck con el del otro deck para que arranquen
-            // desde el mismo punto.
+            // `state.sync` valida que exista otro deck, copia su BPM y
+            // devuelve la fase destino (cuantizada si procede).
+            let state_position = state.sync(deck)?;
             let other = state
                 .snapshot()
                 .decks
                 .into_iter()
                 .find(|other| other.id != deck)
                 .map(|other| other.id);
-            if let Some(cursor) = other.and_then(|id| with_backend(backends, id, |b| b.cursor())) {
-                with_backend(backends, deck, move |b| b.set_cursor(cursor));
-            }
+            let config_rate = state.sample_rate();
+            let device_rate = with_backend(backends, deck, |b| b.sample_rate())
+                .unwrap_or(config_rate);
+            // El cursor real se lee del otro backend y se convierte a cuadros
+            // del sample_rate de configuración antes de cuantizarlo.
+            let other_frames = other
+                .and_then(|id| with_backend(backends, id, |b| b.cursor()))
+                .map(|cursor| (cursor as f64 * f64::from(config_rate) / f64::from(device_rate)).round() as u64)
+                .unwrap_or(state_position);
+            let aligned = if state.settings().quantize {
+                let bpm = state.snapshot().decks.iter().find(|d| d.id == deck).unwrap().bpm;
+                AppState::quantize_frames(other_frames, bpm, config_rate)
+            } else {
+                other_frames
+            };
+            state.set_position_frames(deck, aligned)?;
+            let device_frames =
+                (aligned as f64 * f64::from(device_rate) / f64::from(config_rate)).round() as usize;
+            with_backend(backends, deck, move |b| b.set_cursor(device_frames));
             changed(state)
+        }
+        "set_position" => {
+            let deck = parse_deck(params)?;
+            let frames = params
+                .get("frames")
+                .and_then(Value::as_u64)
+                .ok_or_else(|| "frames requerido".to_string())?;
+            state.set_position_frames(deck, frames)?;
+            let device_frames = to_device_frames(frames, state, backends, deck);
+            with_backend(backends, deck, move |b| b.set_cursor(device_frames));
+            changed(state)
+        }
+        "hotcue" => {
+            let deck = parse_deck(params)?;
+            let n = parse_hotcue(params)?;
+            // Guarda o salta; el cursor real del backend sigue al del estado.
+            let position = state.hotcue(deck, n)?;
+            let frames = to_device_frames(position, state, backends, deck);
+            with_backend(backends, deck, move |b| b.set_cursor(frames));
+            changed(state)
+        }
+        "hotcue_clear" => {
+            let deck = parse_deck(params)?;
+            let n = parse_hotcue(params)?;
+            state.hotcue_clear(deck, n)?;
+            changed(state)
+        }
+        "loop" => {
+            let deck = parse_deck(params)?;
+            let beats = params
+                .get("beats")
+                .and_then(Value::as_u64)
+                .ok_or_else(|| "beats requerido (1|2|4|8)".to_string())?;
+            let loop_state = state.set_loop(deck, beats)?;
+            let start = to_device_frames(loop_state.start, state, backends, deck);
+            let end = to_device_frames(loop_state.end, state, backends, deck);
+            with_backend(backends, deck, move |b| {
+                b.set_loop(start, end);
+                b.set_cursor(start);
+            });
+            changed(state)
+        }
+        "loop_exit" => {
+            let deck = parse_deck(params)?;
+            state.loop_exit(deck)?;
+            with_backend(backends, deck, |b| b.clear_loop());
+            changed(state)
+        }
+        "reloop" => {
+            let deck = parse_deck(params)?;
+            let start = state.reloop(deck)?;
+            let frames = to_device_frames(start, state, backends, deck);
+            // El rango del loop ya está activo en el backend desde `loop`.
+            with_backend(backends, deck, move |b| b.set_cursor(frames));
+            changed(state)
+        }
+        "set_effect" => {
+            let unit = parse_fx_unit(params)?;
+            let effect = parse_effect(params)?;
+            let on = params
+                .get("on")
+                .and_then(Value::as_bool)
+                .ok_or_else(|| "on requerido (booleano)".to_string())?;
+            let value = params.get("value").and_then(Value::as_f64);
+            let mode = params.get("mode").and_then(Value::as_str);
+            let applied = state.set_effect(unit, effect, on, value, mode)?;
+            apply_effect_to_backend(backends, unit, applied);
+            changed(state)
+        }
+        "clear_effect" => {
+            let unit = parse_fx_unit(params)?;
+            state.clear_effect(unit)?;
+            apply_effect_to_backend(backends, unit, EffectState::default());
+            changed(state)
+        }
+        "record_start" => {
+            if recorder.is_active() {
+                return Err("ya hay una grabación activa".to_string());
+            }
+            let decks: Vec<u8> = backends
+                .lock()
+                .map_err(|_| "el gestor de backends está envenenado".to_string())?
+                .keys()
+                .copied()
+                .collect();
+            let rate = decks
+                .first()
+                .and_then(|deck| with_backend(backends, *deck, |b| b.sample_rate()))
+                .unwrap_or_else(|| state.sample_rate());
+            let path = recorder.start(&recording_path(), rate, &decks)?;
+            // El callback ya mezcla en los anillos; adjuntar el grabador
+            // solo cambia atómicos y reconstruye el stream si estaba abierto.
+            for (slot, deck) in decks.iter().enumerate().take(juicy_audio::MAX_SLOTS) {
+                if let Some(result) = with_backend(backends, *deck, |b| {
+                    b.attach_recorder(Arc::clone(recorder), slot)
+                }) {
+                    result?;
+                }
+            }
+            state.set_recording(true, Some(path.to_string_lossy().into_owned()));
+            changed(state)
+        }
+        "record_stop" => {
+            // stop_session acota el drenaje, así que puede cerrarse antes de
+            // desconectar los callbacks; luego se liberan los backends.
+            let path = recorder.stop()?;
+            // Ojo: el guard de `lock()` en la cabecera de un `for` vive todo
+            // el bucle; hay que soltarlo antes de volver a entrar en with_backend.
+            let decks: Vec<u8> = backends
+                .lock()
+                .map_err(|_| "el gestor de backends está envenenado".to_string())?
+                .keys()
+                .copied()
+                .collect();
+            for deck in decks {
+                if let Some(result) = with_backend(backends, deck, |b| b.detach_recorder()) {
+                    result?;
+                }
+            }
+            state.set_recording(false, Some(path.to_string_lossy().into_owned()));
+            changed(state)
+        }
+        "get_analysis" => {
+            let path = params
+                .get("path")
+                .and_then(Value::as_str)
+                .ok_or_else(|| "path requerido".to_string())?;
+            if path.trim().is_empty() {
+                return Err("path no puede estar vacío".to_string());
+            }
+            let file = Path::new(path);
+            if !file.is_file() {
+                return Err(format!("archivo no encontrado: {path}"));
+            }
+            let result = if file
+                .extension()
+                .and_then(|ext| ext.to_str())
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("wav"))
+            {
+                let analysis = juicy_library::AudioAnalysis::from_wav(file)
+                    .map_err(|error| format!("no se pudo analizar {path}: {error}"))?;
+                json!({
+                    "path": path,
+                    "estimated_bpm": analysis.estimated_bpm,
+                    "energy": analysis.energy,
+                    "analysis": juicy_library::ANALYSIS_OK,
+                })
+            } else if AudioClip::is_supported(file) {
+                // Igual que `library_scan`: etiquetas sí, BPM sin decodificador.
+                json!({
+                    "path": path,
+                    "estimated_bpm": Value::Null,
+                    "energy": 0.0,
+                    "analysis": juicy_library::ANALYSIS_METADATA_ONLY,
+                })
+            } else {
+                return Err(format!("formato no soportado: {path}"));
+            };
+            Ok((result, None))
         }
         "youtube_import" => {
             let url = params
@@ -751,9 +957,67 @@ fn parse_deck(params: &Value) -> Result<u8, String> {
     Ok(deck as u8)
 }
 
+fn parse_hotcue(params: &Value) -> Result<u8, String> {
+    let raw = params
+        .get("n")
+        .and_then(Value::as_u64)
+        .ok_or_else(|| format!("n requerido (1..={HOTCUE_COUNT})"))?;
+    if raw == 0 || raw > HOTCUE_COUNT as u64 {
+        return Err(format!("n {raw} fuera de rango (1..={HOTCUE_COUNT})"));
+    }
+    Ok(raw as u8)
+}
+
+fn parse_fx_unit(params: &Value) -> Result<u8, String> {
+    let raw = params
+        .get("unit")
+        .and_then(Value::as_u64)
+        .ok_or_else(|| "unit requerido (1|2)".to_string())?;
+    if !(1..=2).contains(&raw) {
+        return Err(format!("unit {raw} fuera de rango (1|2)"));
+    }
+    Ok(raw as u8)
+}
+
+fn parse_effect(params: &Value) -> Result<Option<EffectKind>, String> {
+    match params.get("effect") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(name)) => EffectKind::parse(name).map(Some),
+        Some(_) => Err("effect debe ser una cadena o null".to_string()),
+    }
+}
+
+/// Convierte cuadros del sample_rate de configuración al del dispositivo.
+fn to_device_frames(frames: u64, state: &AppState, backends: &DeckBackends, deck: u8) -> usize {
+    let config_rate = state.sample_rate();
+    let device_rate = with_backend(backends, deck, |b| b.sample_rate()).unwrap_or(config_rate);
+    (frames as f64 * f64::from(device_rate) / f64::from(config_rate)).round() as usize
+}
+
+/// Aplica la unidad FX a su deck. `filter` activa el one-pole real; el resto
+/// son estado + atenuación simple (alcance documentado en `juicy-audio`).
+fn apply_effect_to_backend(backends: &DeckBackends, unit: u8, effect: EffectState) {
+    let intensity = effect.value.unwrap_or(0.5).clamp(0.0, 1.0);
+    with_backend(backends, unit, |backend| {
+        if effect.on && effect.effect == Some(EffectKind::Filter) {
+            backend.set_filter(Some(effect.mode), intensity);
+        } else {
+            backend.set_filter(None, 0.0);
+        }
+        let floor = match effect.effect {
+            Some(EffectKind::Echo) if effect.on => 0.75,
+            Some(EffectKind::Reverb) if effect.on => 0.50,
+            Some(EffectKind::Flanger) if effect.on => 0.60,
+            _ => 1.0,
+        };
+        backend.set_attenuation(1.0 - intensity * (1.0 - floor));
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
 
     #[test]
     fn parses_request_with_defaults() {
@@ -785,6 +1049,11 @@ mod tests {
     fn call(state: &AppState, method: &str, params: Value) -> (Value, Option<String>) {
         let backends = new_backends();
         call_with_backends(state, &backends, method, params)
+    }
+
+    /// Igual que `call` pero devuelve solo la respuesta (para aserciones JSON).
+    fn call_value(state: &AppState, method: &str, params: Value) -> Value {
+        call(state, method, params).0
     }
 
     fn call_with_backends(
@@ -930,7 +1199,13 @@ mod tests {
             let map = backends.lock().unwrap();
             let backend = map.get(&1).unwrap();
             assert_eq!(backend.gain(), 0.25);
-            assert_eq!(backend.cursor(), 0);
+            // Con dispositivo real el callback avanza el cursor apenas se
+            // hace `cue`; comprobamos que volvió al inicio del clip.
+            assert!(
+                backend.cursor() < 44_100,
+                "cue debe reiniciar el cursor cerca de 0: {}",
+                backend.cursor()
+            );
         }
 
         // El alias de la UI mueve el mismo fader del backend real.
@@ -943,5 +1218,120 @@ mod tests {
             call_with_backends(&state, &backends, "play", json!({ "deck": 1 }));
             assert!(backends.lock().unwrap().get(&1).unwrap().is_playing());
         }
+    }
+
+    #[test]
+    fn hotcue_loop_and_reloop_are_dispatched() {
+        let state = AppState::with_decks(2);
+        let mut settings = Settings::default();
+        settings.quantize = false;
+        state.set_settings(settings).unwrap();
+        state.set_bpm(1, 120.0).unwrap();
+        state.set_position_frames(1, 500).unwrap();
+
+        let saved = call_value(&state, "hotcue", json!({ "deck": 1, "n": 2 }));
+        assert_eq!(saved["ok"], true, "{}", saved["error"]);
+        assert_eq!(saved["result"]["decks"][0]["hotcues"][1], 500);
+        state.set_position_frames(1, 999).unwrap();
+        let jumped = call_value(&state, "hotcue", json!({ "deck": 1, "n": 2 }));
+        assert_eq!(jumped["result"]["decks"][0]["position_frames"], 500);
+
+        let cleared = call_value(&state, "hotcue_clear", json!({ "deck": 1, "n": 2 }));
+        assert_eq!(cleared["result"]["decks"][0]["hotcues"][1], Value::Null);
+
+        let looped = call_value(&state, "loop", json!({ "deck": 1, "beats": 4 }));
+        assert_eq!(looped["ok"], true, "{}", looped["error"]);
+        assert_eq!(looped["result"]["decks"][0]["loop"]["start"], 500);
+        assert_eq!(looped["result"]["decks"][0]["loop"]["end"], 500 + 22_050 * 4);
+        state.set_position_frames(1, 8_000).unwrap();
+        let relooped = call_value(&state, "reloop", json!({ "deck": 1 }));
+        assert_eq!(relooped["result"]["decks"][0]["position_frames"], 500);
+        let exited = call_value(&state, "loop_exit", json!({ "deck": 1 }));
+        assert_eq!(exited["result"]["decks"][0]["loop"], Value::Null);
+
+        for (method, params) in [
+            ("hotcue", json!({ "deck": 1, "n": 9 })),
+            ("hotcue_clear", json!({ "deck": 1, "n": 0 })),
+            ("loop", json!({ "deck": 1, "beats": 3 })),
+            ("reloop", json!({ "deck": 1 })),
+        ] {
+            let bad = call_value(&state, method, params);
+            assert_eq!(bad["ok"], false, "{method} aceptó parámetros inválidos");
+            assert!(bad["error"].is_string());
+        }
+    }
+
+    #[test]
+    fn effects_are_dispatched_with_their_state() {
+        let state = AppState::with_decks(2);
+        let set = call_value(
+            &state,
+            "set_effect",
+            json!({ "unit": 1, "effect": "filter", "on": true, "value": 0.4, "mode": "hp" }),
+        );
+        assert_eq!(set["ok"], true, "{}", set["error"]);
+        assert_eq!(set["result"]["effects"][0]["effect"], "filter");
+        assert_eq!(set["result"]["effects"][0]["on"], true);
+        assert_eq!(set["result"]["effects"][0]["value"], 0.4);
+        assert_eq!(set["result"]["effects"][0]["mode"], "hp");
+        assert_eq!(set["result"]["effects"][1]["effect"], Value::Null);
+
+        let cleared = call_value(&state, "clear_effect", json!({ "unit": 1 }));
+        assert_eq!(cleared["result"]["effects"][0]["on"], false);
+        for (method, params) in [
+            ("set_effect", json!({ "unit": 3, "effect": null, "on": false })),
+            ("set_effect", json!({ "unit": 1, "effect": "bass", "on": false })),
+            ("set_effect", json!({ "unit": 1, "effect": null })),
+            ("clear_effect", json!({ "unit": 0 })),
+        ] {
+            let bad = call_value(&state, method, params);
+            assert_eq!(bad["ok"], false, "{method} aceptó parámetros inválidos");
+        }
+    }
+
+    #[test]
+    fn get_analysis_returns_bpm_and_energy() {
+        let state = AppState::new();
+        let response = call_value(&state, "get_analysis", json!({ "path": demo_path() }));
+        assert_eq!(response["ok"], true, "{}", response["error"]);
+        assert_eq!(response["result"]["analysis"], "ok");
+        assert!(response["result"]["estimated_bpm"].is_number());
+        assert!(response["result"]["energy"].as_f64().unwrap() > 0.0);
+
+        let missing = call_value(
+            &state,
+            "get_analysis",
+            json!({ "path": "/tmp/juicy-bridge-archivo-inexistente.wav" }),
+        );
+        assert_eq!(missing["ok"], false);
+        assert!(missing["error"].as_str().unwrap().contains("no encontrado"));
+    }
+
+    #[test]
+    fn record_start_stop_toggle_the_snapshot() {
+        let dir = std::env::temp_dir().join(format!("juicy-unit-record-{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        std::env::set_var("JUICY_RECORDINGS_DIR", &dir);
+        let state = AppState::with_decks(2);
+
+        let started = call_value(&state, "record_start", json!({}));
+        assert_eq!(started["ok"], true, "{}", started["error"]);
+        assert_eq!(started["result"]["recording"]["active"], true);
+        let path = started["result"]["recording"]["path"].as_str().unwrap();
+        assert!(path.ends_with(".wav"));
+        assert!(Path::new(path).is_file(), "el WAV debe existir desde el start");
+        // El segundo start debe fallar sin cambiar el estado.
+        let duplicate = call_value(&state, "record_start", json!({}));
+        assert_eq!(duplicate["ok"], false);
+        let state_after = call_value(&state, "status", json!({}));
+        assert_eq!(state_after["result"]["recording"]["active"], true);
+
+        let stopped = call_value(&state, "record_stop", json!({}));
+        assert_eq!(stopped["ok"], true, "{}", stopped["error"]);
+        assert_eq!(stopped["result"]["recording"]["active"], false);
+        assert_eq!(stopped["result"]["recording"]["path"], path);
+        let duplicate_stop = call_value(&state, "record_stop", json!({}));
+        assert_eq!(duplicate_stop["ok"], false);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

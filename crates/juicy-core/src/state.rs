@@ -90,6 +90,122 @@ impl EqState {
     }
 }
 
+/// Número de hotcues por deck (tipo Mixxx: 8 pads).
+pub const HOTCUE_COUNT: usize = 8;
+
+/// Valores por defecto de los campos nuevos, usados al deserializar snapshots
+/// antiguos. Funciones (y no `Default`) para no depender del tamaño del array.
+fn default_hotcues() -> [Option<u64>; HOTCUE_COUNT] {
+    [None; HOTCUE_COUNT]
+}
+
+fn default_effects() -> [EffectState; 2] {
+    [EffectState::default(), EffectState::default()]
+}
+
+/// Modo del filtro one-pole implementado en el callback de CPAL.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum FilterMode {
+    #[default]
+    Lp,
+    Hp,
+}
+
+impl FilterMode {
+    pub fn parse(value: &str) -> Result<Self, String> {
+        match value {
+            "lp" => Ok(Self::Lp),
+            "hp" => Ok(Self::Hp),
+            other => Err(format!("modo de filtro desconocido: {other} (lp|hp)")),
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Lp => "lp",
+            Self::Hp => "hp",
+        }
+    }
+}
+
+fn default_recording() -> RecordingState {
+    RecordingState::default()
+}
+
+/// Rango de un loop, en cuadros del sample_rate de configuración.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LoopState {
+    pub start: u64,
+    pub end: u64,
+}
+
+/// Efecto disponible en una unidad FX (una por deck).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum EffectKind {
+    Filter,
+    Echo,
+    Reverb,
+    Flanger,
+}
+
+impl EffectKind {
+    /// Parsea el nombre del protocolo.
+    pub fn parse(value: &str) -> Result<Self, String> {
+        match value {
+            "filter" => Ok(Self::Filter),
+            "echo" => Ok(Self::Echo),
+            "reverb" => Ok(Self::Reverb),
+            "flanger" => Ok(Self::Flanger),
+            other => Err(format!(
+                "efecto desconocido: {other} (filter|echo|reverb|flanger)"
+            )),
+        }
+    }
+
+    /// Nombre usado en el protocolo y en el snapshot.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Filter => "filter",
+            Self::Echo => "echo",
+            Self::Reverb => "reverb",
+            Self::Flanger => "flanger",
+        }
+    }
+}
+
+/// Estado de una unidad FX. `value` es el parámetro normalizado `[0, 1]`
+/// (cutoff para `filter`, intensidad para el resto).
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct EffectState {
+    #[serde(default)]
+    pub effect: Option<EffectKind>,
+    #[serde(default)]
+    pub on: bool,
+    #[serde(default)]
+    pub value: Option<f64>,
+    /// Modo del filtro one-pole (`"lp"` o `"hp"`); solo aplica a `filter`.
+    #[serde(default)]
+    pub mode: FilterMode,
+}
+
+impl Default for EffectState {
+    fn default() -> Self {
+        Self { effect: None, on: false, value: None, mode: FilterMode::Lp }
+    }
+}
+
+/// Estado de la grabación de la salida master.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecordingState {
+    #[serde(default)]
+    pub active: bool,
+    /// Ruta del último archivo iniciado; se conserva tras `record_stop`.
+    #[serde(default)]
+    pub path: Option<String>,
+}
+
 /// Estado de un deck. Se serializa tal cual al JSON del contrato.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct DeckState {
@@ -106,6 +222,13 @@ pub struct DeckState {
     /// Cursor en cuadros; `cue` lo devuelve a 0.
     #[serde(default)]
     pub position_frames: u64,
+    /// 8 pads de hotcue: `None` = libre, `Some(cuadro)` = punto guardado.
+    #[serde(default = "default_hotcues")]
+    pub hotcues: [Option<u64>; HOTCUE_COUNT],
+    /// Loop activo del deck, en cuadros. En JSON se llama `loop` (`loop` es
+    /// palabra reservada en Rust, de ahí el nombre interno `loop_range`).
+    #[serde(default, rename = "loop")]
+    pub loop_range: Option<LoopState>,
 }
 
 impl DeckState {
@@ -119,6 +242,8 @@ impl DeckState {
             gain: default_unit(),
             eq: EqState::default(),
             position_frames: 0,
+            hotcues: default_hotcues(),
+            loop_range: None,
         }
     }
 }
@@ -134,6 +259,12 @@ pub struct StateSnapshot {
     /// Preferencias persistentes (por defecto si faltan en un snapshot viejo).
     #[serde(default)]
     pub settings: Settings,
+    /// Unidad FX por deck: `effects[0]` → deck 1, `effects[1]` → deck 2.
+    #[serde(default = "default_effects")]
+    pub effects: [EffectState; 2],
+    /// Grabación de la salida master.
+    #[serde(default = "default_recording")]
+    pub recording: RecordingState,
 }
 
 /// Deserialización compatible con snapshots anteriores: los campos nuevos
@@ -155,6 +286,10 @@ impl<'de> Deserialize<'de> for StateSnapshot {
             crossfader: f64,
             #[serde(default)]
             settings: Settings,
+            #[serde(default = "default_effects")]
+            effects: [EffectState; 2],
+            #[serde(default = "default_recording")]
+            recording: RecordingState,
         }
 
         let wire = Wire::deserialize(deserializer)?;
@@ -164,6 +299,8 @@ impl<'de> Deserialize<'de> for StateSnapshot {
             audio: wire.audio,
             crossfader: wire.crossfader,
             settings: wire.settings,
+            effects: wire.effects,
+            recording: wire.recording,
         })
     }
 }
@@ -174,6 +311,8 @@ struct Inner {
     audio: String,
     crossfader: f64,
     settings: Settings,
+    effects: [EffectState; 2],
+    recording: RecordingState,
 }
 
 impl Default for Inner {
@@ -185,6 +324,8 @@ impl Default for Inner {
             crossfader: default_crossfader(),
             // El daemon carga el archivo al arrancar; aquí no hay E/S.
             settings: Settings::default(),
+            effects: default_effects(),
+            recording: RecordingState::default(),
         }
     }
 }
@@ -211,6 +352,8 @@ impl AppState {
                 audio: AUDIO_STOPPED.to_string(),
                 crossfader: default_crossfader(),
                 settings: Settings::default(),
+                effects: default_effects(),
+                recording: RecordingState::default(),
             })),
             events: Arc::new(EventBus::new()),
         }
@@ -225,6 +368,8 @@ impl AppState {
             audio: inner.audio.clone(),
             crossfader: inner.crossfader,
             settings: inner.settings.clone(),
+            effects: inner.effects,
+            recording: inner.recording.clone(),
         }
     }
 
@@ -372,10 +517,255 @@ impl AppState {
         Ok(())
     }
 
+    /// Sample_rate de configuración del motor (`running@44100` → 44100).
+    /// Sin motor en marcha se usa el de `AudioConfig::default()` (44100).
+    pub fn sample_rate(&self) -> u32 {
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner
+            .audio
+            .strip_prefix("running@")
+            .and_then(|raw| raw.parse::<u32>().ok())
+            .filter(|rate| *rate > 0)
+            .unwrap_or(44_100)
+    }
+
+    /// Cuadros que dura un beat a un BPM y sample_rate dados.
+    pub fn frames_per_beat(bpm: f64, sample_rate: u32) -> Option<u64> {
+        if !bpm.is_finite() || !(MIN_BPM..=MAX_BPM).contains(&bpm) || sample_rate == 0 {
+            return None;
+        }
+        Some((sample_rate as f64 * 60.0 / bpm).round().max(1.0) as u64)
+    }
+
+    /// Redondea una posición al beat más cercano (quantize de Mixxx).
+    pub fn quantize_frames(frames: u64, bpm: f64, sample_rate: u32) -> u64 {
+        match Self::frames_per_beat(bpm, sample_rate) {
+            Some(beat) => ((frames as f64 / beat as f64).round() as u64).saturating_mul(beat),
+            None => frames,
+        }
+    }
+
+    /// Posición ya cuantizada según el ajuste `quantize` vigente.
+    fn quantized_position(&self, frames: u64, bpm: f64) -> u64 {
+        let quantize = self.inner.lock().unwrap_or_else(|e| e.into_inner()).settings.quantize;
+        if quantize {
+            Self::quantize_frames(frames, bpm, self.sample_rate())
+        } else {
+            frames
+        }
+    }
+
+    /// Mueve el cursor del estado a `frames` (el puente mueve además el cursor
+    /// real del backend). Devuelve la posición aplicada.
+    pub fn set_position_frames(&self, id: u8, frames: u64) -> Result<u64, String> {
+        {
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let deck = inner
+                .decks
+                .iter_mut()
+                .find(|d| d.id == id)
+                .ok_or_else(|| format!("deck {id} inexistente"))?;
+            deck.position_frames = frames;
+        }
+        self.events.emit(Event::DeckPositionChanged { deck: id, position_frames: frames });
+        Ok(frames)
+    }
+
+    /// Hotcue: guarda la posición actual si el pad está libre; si ya tiene
+    /// posición, salta a ella. Devuelve la posición guardada/o destino.
+    pub fn hotcue(&self, id: u8, n: u8) -> Result<u64, String> {
+        Self::validate_hotcue(n)?;
+        let (position, bpm) = {
+            let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let deck = inner
+                .decks
+                .iter()
+                .find(|d| d.id == id)
+                .ok_or_else(|| format!("deck {id} inexistente"))?;
+            (deck.position_frames, deck.bpm)
+        };
+        let position = self.quantized_position(position, bpm);
+        let (applied, jumped) = {
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let deck = inner
+                .decks
+                .iter_mut()
+                .find(|d| d.id == id)
+                .ok_or_else(|| format!("deck {id} inexistente"))?;
+            match deck.hotcues[usize::from(n) - 1] {
+                Some(saved) => {
+                    deck.position_frames = saved;
+                    (saved, true)
+                }
+                None => {
+                    deck.hotcues[usize::from(n) - 1] = Some(position);
+                    (position, false)
+                }
+            }
+        };
+        self.events.emit(Event::HotcueChanged { deck: id, n, position: Some(applied) });
+        if jumped {
+            self.events.emit(Event::DeckPositionChanged { deck: id, position_frames: applied });
+        }
+        Ok(applied)
+    }
+
+    /// Libera un pad de hotcue.
+    pub fn hotcue_clear(&self, id: u8, n: u8) -> Result<(), String> {
+        Self::validate_hotcue(n)?;
+        {
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let deck = inner
+                .decks
+                .iter_mut()
+                .find(|d| d.id == id)
+                .ok_or_else(|| format!("deck {id} inexistente"))?;
+            deck.hotcues[usize::from(n) - 1] = None;
+        }
+        self.events.emit(Event::HotcueChanged { deck: id, n, position: None });
+        Ok(())
+    }
+
+    fn validate_hotcue(n: u8) -> Result<(), String> {
+        if n == 0 || usize::from(n) > HOTCUE_COUNT {
+            Err(format!("hotcue n fuera de rango ({n}, permitido 1..={HOTCUE_COUNT})"))
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Crea un loop de 1, 2, 4 u 8 beats desde la posición actual. El inicio
+    /// se cuantiza si `settings.quantize` está activo.
+    pub fn set_loop(&self, id: u8, beats: u64) -> Result<LoopState, String> {
+        if !matches!(beats, 1 | 2 | 4 | 8) {
+            return Err(format!("beats de loop inválido: {beats} (1|2|4|8)"));
+        }
+        let (position, bpm) = {
+            let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let deck = inner
+                .decks
+                .iter()
+                .find(|d| d.id == id)
+                .ok_or_else(|| format!("deck {id} inexistente"))?;
+            (deck.position_frames, deck.bpm)
+        };
+        let start = self.quantized_position(position, bpm);
+        let beat = Self::frames_per_beat(bpm, self.sample_rate())
+            .ok_or_else(|| format!("bpm {bpm} no permite calcular el loop"))?;
+        let span = beat.saturating_mul(beats);
+        let loop_state = LoopState { start, end: start.saturating_add(span) };
+        {
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let deck = inner
+                .decks
+                .iter_mut()
+                .find(|d| d.id == id)
+                .ok_or_else(|| format!("deck {id} inexistente"))?;
+            deck.loop_range = Some(loop_state);
+            deck.position_frames = start;
+        }
+        self.events.emit(Event::LoopChanged { deck: id, loop_range: Some(loop_state) });
+        self.events.emit(Event::DeckPositionChanged { deck: id, position_frames: start });
+        Ok(loop_state)
+    }
+
+    /// Desactiva el loop del deck sin mover el cursor.
+    pub fn loop_exit(&self, id: u8) -> Result<(), String> {
+        {
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let deck = inner
+                .decks
+                .iter_mut()
+                .find(|d| d.id == id)
+                .ok_or_else(|| format!("deck {id} inexistente"))?;
+            deck.loop_range = None;
+        }
+        self.events.emit(Event::LoopChanged { deck: id, loop_range: None });
+        Ok(())
+    }
+
+    /// Reloop: vuelve al inicio del loop y lo reactiva. Devuelve ese inicio.
+    pub fn reloop(&self, id: u8) -> Result<u64, String> {
+        let loop_state = {
+            let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let deck = inner
+                .decks
+                .iter()
+                .find(|d| d.id == id)
+                .ok_or_else(|| format!("deck {id} inexistente"))?;
+            deck.loop_range.ok_or_else(|| format!("deck {id} no tiene loop activo"))?
+        };
+        self.set_position_frames(id, loop_state.start)?;
+        self.events.emit(Event::LoopChanged { deck: id, loop_range: Some(loop_state) });
+        Ok(loop_state.start)
+    }
+
+    /// Configura una unidad FX (`1` → deck 1, `2` → deck 2).
+    pub fn set_effect(
+        &self,
+        unit: u8,
+        effect: Option<EffectKind>,
+        on: bool,
+        value: Option<f64>,
+        mode: Option<&str>,
+    ) -> Result<EffectState, String> {
+        Self::validate_fx_unit(unit)?;
+        if let Some(value) = value {
+            Self::validate_unit_value(value, "value")?;
+        }
+        let mode = match mode {
+            Some(raw) => FilterMode::parse(raw)?,
+            None => FilterMode::Lp,
+        };
+        let state = EffectState { effect, on: on && effect.is_some(), value, mode };
+        {
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            inner.effects[usize::from(unit) - 1] = state;
+        }
+        self.events.emit(Event::EffectChanged { unit, state });
+        Ok(state)
+    }
+
+    /// Deja una unidad FX en su estado neutral.
+    pub fn clear_effect(&self, unit: u8) -> Result<(), String> {
+        Self::validate_fx_unit(unit)?;
+        {
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            inner.effects[usize::from(unit) - 1] = EffectState::default();
+        }
+        self.events.emit(Event::EffectChanged { unit, state: EffectState::default() });
+        Ok(())
+    }
+
+    fn validate_fx_unit(unit: u8) -> Result<(), String> {
+        if !(1..=2).contains(&unit) {
+            Err(format!("unidad FX fuera de rango: {unit} (1|2)"))
+        } else {
+            Ok(())
+        }
+    }
+
+    fn validate_unit_value(value: f64, name: &str) -> Result<(), String> {
+        if !value.is_finite() || !(0.0..=1.0).contains(&value) {
+            return Err(format!("{name} {value} fuera de rango (0..=1)"));
+        }
+        Ok(())
+    }
+
+    /// Refleja el estado de la grabación del master en el snapshot.
+    pub fn set_recording(&self, active: bool, path: Option<String>) {
+        {
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            inner.recording = RecordingState { active, path: path.clone() };
+        }
+        self.events.emit(Event::RecordingChanged { active, path });
+    }
+
     /// Iguala el BPM del deck al del otro deck (en un par de 2 decks, a su
-    /// contraparte; con más decks, al primero que no sea él mismo).
-    pub fn sync(&self, id: u8) -> Result<(), String> {
-        let bpm = {
+    /// contraparte; con más decks, al primero que no sea él mismo) y devuelve
+    /// la posición de fase destino (cuantizada si `quantize` está activo).
+    pub fn sync(&self, id: u8) -> Result<u64, String> {
+        let (bpm, position) = {
             let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             let target = inner
                 .decks
@@ -387,12 +777,13 @@ impl AppState {
                 .iter()
                 .find(|d| d.id != target.id)
                 .ok_or_else(|| "sync requiere al menos dos decks".to_string())?;
-            other.bpm
+            (other.bpm, other.position_frames)
         };
         // `set_bpm` valida el rango y emite `DeckBpmChanged`.
         self.set_bpm(id, bpm)?;
+        let position = self.quantized_position(position, bpm);
         self.events.emit(Event::DeckSynced { deck: id, bpm });
-        Ok(())
+        Ok(position)
     }
 
     /// Fija la representación textual del audio (`"stopped"` o `"running@<hz>"`)
@@ -435,7 +826,7 @@ mod tests {
         let json = serde_json::to_string(&AppState::new().snapshot()).unwrap();
         assert_eq!(
             json,
-            r#"{"product":"juicy-spicy","decks":[{"id":1,"bpm":128.0,"playing":false,"track":null,"gain":1.0,"eq":{"low":1.0,"mid":1.0,"high":1.0},"position_frames":0}],"audio":"stopped","crossfader":0.5,"settings":{"bridge_host":"127.0.0.1","bridge_port":8787,"audio_latency_ms":20,"theme_seed":null,"last_project":null,"quantize":true,"autoplay":false,"vinyl_mode":false}}"#
+            r#"{"product":"juicy-spicy","decks":[{"id":1,"bpm":128.0,"playing":false,"track":null,"gain":1.0,"eq":{"low":1.0,"mid":1.0,"high":1.0},"position_frames":0,"hotcues":[null,null,null,null,null,null,null,null],"loop":null}],"audio":"stopped","crossfader":0.5,"settings":{"bridge_host":"127.0.0.1","bridge_port":8787,"audio_latency_ms":20,"theme_seed":null,"last_project":null,"quantize":true,"autoplay":false,"vinyl_mode":false},"effects":[{"effect":null,"on":false,"value":null,"mode":"lp"},{"effect":null,"on":false,"value":null,"mode":"lp"}],"recording":{"active":false,"path":null}}"#
         );
     }
 
@@ -447,6 +838,10 @@ mod tests {
         assert_eq!(snapshot.decks[0].gain, 1.0);
         assert_eq!(snapshot.decks[0].eq, EqState::default());
         assert_eq!(snapshot.decks[0].position_frames, 0);
+        assert_eq!(snapshot.decks[0].hotcues, default_hotcues());
+        assert_eq!(snapshot.decks[0].loop_range, None);
+        assert_eq!(snapshot.effects, default_effects());
+        assert_eq!(snapshot.recording, RecordingState::default());
 
         // Un snapshot sin `decks`/`audio` tampoco rompe.
         let minimal: StateSnapshot = serde_json::from_str("{}").unwrap();
@@ -596,5 +991,121 @@ mod tests {
         let single = AppState::new();
         assert!(single.sync(1).unwrap_err().contains("al menos dos decks"));
         assert!(state.sync(3).is_err());
+    }
+
+    #[test]
+    fn quantize_rounds_to_the_nearest_beat() {
+        // 128 BPM a 44.1 kHz → 20 671.875 ≈ 20 672 cuadros por beat.
+        let beat = AppState::frames_per_beat(128.0, 44_100).unwrap();
+        assert_eq!(beat, 20_672);
+        assert_eq!(AppState::quantize_frames(beat + 10, 128.0, 44_100), beat);
+        assert_eq!(AppState::quantize_frames(beat * 3 - 10, 128.0, 44_100), beat * 3);
+        assert_eq!(AppState::quantize_frames(999, 0.0, 44_100), 999);
+    }
+
+    #[test]
+    fn hotcues_store_jump_and_clear() {
+        let state = AppState::new();
+        let mut settings = Settings::default();
+        settings.quantize = false;
+        state.set_settings(settings).unwrap();
+        state.set_position_frames(1, 12_345).unwrap();
+
+        assert_eq!(state.hotcue(1, 3).unwrap(), 12_345);
+        assert_eq!(state.snapshot().decks[0].hotcues[2], Some(12_345));
+
+        state.set_position_frames(1, 99).unwrap();
+        assert_eq!(state.hotcue(1, 3).unwrap(), 12_345);
+        assert_eq!(state.snapshot().decks[0].position_frames, 12_345);
+
+        state.hotcue_clear(1, 3).unwrap();
+        assert_eq!(state.snapshot().decks[0].hotcues[2], None);
+        assert!(state.hotcue(1, 0).is_err());
+        assert!(state.hotcue(1, 9).is_err());
+        assert!(state.hotcue(9, 1).is_err());
+        assert!(state.hotcue_clear(1, 9).is_err());
+    }
+
+    #[test]
+    fn loops_are_measured_in_beats_and_can_exit_and_reloop() {
+        let state = AppState::new();
+        let mut settings = Settings::default();
+        settings.quantize = false;
+        state.set_settings(settings).unwrap();
+        state.set_bpm(1, 120.0).unwrap(); // 22 050 cuadros por beat
+
+        let four = state.set_loop(1, 4).unwrap();
+        assert_eq!(four.start, 0);
+        assert_eq!(four.end, 22_050 * 4);
+        assert_eq!(state.snapshot().decks[0].loop_range, Some(four));
+
+        state.set_position_frames(1, 1_000).unwrap();
+        assert_eq!(state.reloop(1).unwrap(), 0);
+        assert_eq!(state.snapshot().decks[0].position_frames, 0);
+
+        state.loop_exit(1).unwrap();
+        assert_eq!(state.snapshot().decks[0].loop_range, None);
+        assert!(state.reloop(1).is_err());
+        for invalid in [0, 3, 5, 16] {
+            assert!(state.set_loop(1, invalid).is_err());
+        }
+        assert_eq!(state.set_loop(1, 8).unwrap().end, 22_050 * 8);
+    }
+
+    #[test]
+    fn effects_are_per_unit_and_validate_their_params() {
+        let state = AppState::new();
+        let fx = state
+            .set_effect(1, Some(EffectKind::Filter), true, Some(0.25), Some("hp"))
+            .unwrap();
+        assert_eq!(fx.effect, Some(EffectKind::Filter));
+        assert!(fx.on);
+        assert_eq!(fx.value, Some(0.25));
+        assert_eq!(fx.mode, FilterMode::Hp);
+        assert_eq!(state.snapshot().effects[0], fx);
+        assert_eq!(state.snapshot().effects[1], EffectState::default());
+
+        // `effect: null` nunca deja una unidad encendida.
+        let off = state.set_effect(1, None, true, None, None).unwrap();
+        assert!(!off.on);
+        state.clear_effect(1).unwrap();
+        assert_eq!(state.snapshot().effects[0], EffectState::default());
+        assert_eq!(EffectKind::parse("flanger").unwrap(), EffectKind::Flanger);
+        assert!(EffectKind::parse("bass").is_err());
+        assert!(state.set_effect(3, None, false, None, None).is_err());
+        assert!(state.set_effect(1, None, false, Some(1.5), None).is_err());
+        assert!(state.set_effect(1, None, false, None, Some("bandpass")).is_err());
+        assert!(state.clear_effect(0).is_err());
+    }
+
+    #[test]
+    fn recording_state_is_serialized() {
+        let state = AppState::new();
+        state.set_recording(true, Some("/tmp/juicy-spicy-20261129T000000.wav".into()));
+        let snap = state.snapshot();
+        assert!(snap.recording.active);
+        assert_eq!(
+            snap.recording.path.as_deref(),
+            Some("/tmp/juicy-spicy-20261129T000000.wav")
+        );
+        let json = serde_json::to_value(&snap).unwrap();
+        assert_eq!(json["recording"]["active"], true);
+        assert!(json["recording"]["path"].as_str().unwrap().ends_with(".wav"));
+    }
+
+    #[test]
+    fn sync_aligns_phase_quantized_when_requested() {
+        let state = AppState::with_decks(2);
+        state.set_bpm(2, 120.0).unwrap(); // 22 050 cuadros por beat
+        state.set_position_frames(2, 22_100).unwrap(); // a 50 del beat 1
+
+        // Con quantize (por defecto) la fase destino cae en el beat.
+        assert_eq!(state.sync(1).unwrap(), 22_050);
+        assert_eq!(state.snapshot().decks[0].bpm, 120.0);
+
+        let mut settings = state.settings();
+        settings.quantize = false;
+        state.set_settings(settings).unwrap();
+        assert_eq!(state.sync(1).unwrap(), 22_100);
     }
 }

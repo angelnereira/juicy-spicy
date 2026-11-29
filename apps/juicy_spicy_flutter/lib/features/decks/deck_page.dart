@@ -12,12 +12,28 @@ export 'deck_widgets.dart'
 const String kDemoTrackPath =
     '/home/angel-nereira/Github-local-angelnereira/juicy-spicy/assets/audio/demo.wav';
 
+/// Mesa principal. Las vistas WAVEFORMS y 4 DECKS reutilizan este widget con
+/// otra altura de forma de onda / número mínimo de decks.
 class DeckPage extends StatefulWidget {
-  DeckPage({super.key, BridgeLike? bridge})
-      : bridge = bridge ?? BridgeClient.instance;
+  DeckPage({
+    super.key,
+    BridgeLike? bridge,
+    this.minDecks = 2,
+    this.showLibrary = true,
+    this.waveformHeight = 80,
+  }) : bridge = bridge ?? BridgeClient.instance;
 
   /// Cliente compartido con el resto de pantallas (inyectable en tests).
   final BridgeLike bridge;
+
+  /// La vista 4 DECKS garantiza cuatro plataformas aunque el daemon publique menos.
+  final int minDecks;
+
+  /// Las vistas WAVEFORMS y 4 DECKS prescinden de la biblioteca inferior.
+  final bool showLibrary;
+
+  /// Altura de la franja de waveform.
+  final double waveformHeight;
 
   @override
   State<DeckPage> createState() => _DeckPageState();
@@ -58,11 +74,20 @@ class _DeckPageState extends State<DeckPage> {
     super.dispose();
   }
 
+  List<int> get _requiredDeckIds {
+    final ids = <int>{...kMixerDeckIds};
+    for (var id = 1; id <= widget.minDecks; id++) {
+      ids.add(id);
+    }
+    return ids.toList()..sort();
+  }
+
   /// Renderiza todos los decks del snapshot. Si el daemon todavía publica
-  /// menos de dos, se completan con decks vacíos para conservar la mesa.
+  /// menos de los necesarios, se completan con decks vacíos para conservar la
+  /// mesa (y las cuatro plataformas en la vista 4 DECKS).
   List<Map<String, dynamic>> _visibleDecks() {
     final decks = _decksOf(_state).toList();
-    for (final id in kMixerDeckIds) {
+    for (final id in _requiredDeckIds) {
       if (!decks.any((deck) => _deckId(deck) == id)) {
         decks.add(<String, dynamic>{
           'id': id,
@@ -119,6 +144,7 @@ class _DeckPageState extends State<DeckPage> {
 
   /// Comandos del mezclador que el daemon quizá aún no implemente: se envían
   /// igual y un `ok:false` se degrada a un aviso local sin romper la mesa.
+  /// Los controles siguen activos localmente aunque el daemon no responda.
   Future<void> _sendMixer(
     String method,
     Map<String, dynamic> params,
@@ -149,7 +175,11 @@ class _DeckPageState extends State<DeckPage> {
     }
   }
 
-  Widget _buildDeckPanel(BuildContext context, Map<String, dynamic> deck) {
+  Widget _buildDeckPanel(
+    BuildContext context,
+    Map<String, dynamic> deck, {
+    required double waveformHeight,
+  }) {
     final id = _deckId(deck);
     final bpm = _bpmOf(deck);
 
@@ -158,6 +188,7 @@ class _DeckPageState extends State<DeckPage> {
       trackLabel: _trackLabel(deck),
       bpm: bpm,
       playing: deck['playing'] == true,
+      waveformHeight: waveformHeight,
       onPlay: () => unawaited(_send(
             deck['playing'] == true ? 'pause' : 'play',
             <String, dynamic>{'deck': id},
@@ -170,23 +201,62 @@ class _DeckPageState extends State<DeckPage> {
       onRateChangeEnd: (value) => unawaited(
         _send('set_bpm', <String, dynamic>{'deck': id, 'bpm': value}),
       ),
+      onHotcue: (n) => unawaited(
+        _sendMixer('hotcue', <String, dynamic>{'deck': id, 'n': n}),
+      ),
+      onLoop: (beats) => unawaited(
+        _sendMixer('loop', <String, dynamic>{'deck': id, 'beats': beats}),
+      ),
+      onReloop: () => unawaited(
+        _sendMixer('reloop', <String, dynamic>{'deck': id}),
+      ),
+      // El daemon no expone `set_rate`: el rate se traduce a BPM y viaja por
+      // `set_bpm`, que sí está en el contrato.
+      onRatePercent: (rate) => unawaited(
+        _sendMixer('set_bpm', <String, dynamic>{
+          'deck': id,
+          'bpm': DeckPanel.referenceBpm * (1 + rate / 100),
+        }),
+      ),
     );
   }
 
-  List<Widget> _deckWidgets(
-    BuildContext context,
-    List<Map<String, dynamic>> decks, {
-    required bool wide,
-  }) {
-    final widgets = <Widget>[];
-    for (var index = 0; index < decks.length; index++) {
-      if (index > 0) {
-        widgets.add(SizedBox(width: wide ? 12 : 0, height: wide ? 0 : 12));
+  Widget _decksLayout(List<Widget> panels, {required bool wide}) {
+    if (panels.length <= 2) {
+      if (wide) {
+        return Row(
+          children: [
+            for (var index = 0; index < panels.length; index++) ...[
+              if (index > 0) const SizedBox(width: 12),
+              Expanded(child: panels[index]),
+            ],
+          ],
+        );
       }
-      final panel = _buildDeckPanel(context, decks[index]);
-      widgets.add(wide ? Expanded(child: panel) : panel);
+      return Column(
+        children: [
+          for (var index = 0; index < panels.length; index++) ...[
+            if (index > 0) const SizedBox(height: 12),
+            panels[index],
+          ],
+        ],
+      );
     }
-    return widgets;
+
+    // Cuatro decks: rejilla de dos columnas, como la vista 4 DECKS de Mixxx.
+    final rows = <Widget>[];
+    for (var index = 0; index < panels.length; index += 2) {
+      final children = <Widget>[Expanded(child: panels[index])];
+      if (index + 1 < panels.length) {
+        children.addAll(<Widget>[
+          const SizedBox(width: 12),
+          Expanded(child: panels[index + 1]),
+        ]);
+      }
+      rows.add(Row(children: children));
+      if (index + 2 < panels.length) rows.add(const SizedBox(height: 12));
+    }
+    return Column(children: rows);
   }
 
   @override
@@ -198,6 +268,14 @@ class _DeckPageState extends State<DeckPage> {
       builder: (context, constraints) {
         final decks = _visibleDecks();
         final wide = constraints.maxWidth >= 900 && decks.length <= 2;
+        final panels = <Widget>[
+          for (final deck in decks)
+            _buildDeckPanel(
+              context,
+              deck,
+              waveformHeight: widget.waveformHeight,
+            ),
+        ];
 
         return SingleChildScrollView(
           padding: const EdgeInsets.all(16),
@@ -261,10 +339,7 @@ class _DeckPageState extends State<DeckPage> {
                 ),
               ],
               const SizedBox(height: 12),
-              if (wide)
-                Row(children: _deckWidgets(context, decks, wide: true))
-              else
-                Column(children: _deckWidgets(context, decks, wide: false)),
+              _decksLayout(panels, wide: wide),
               const SizedBox(height: 12),
               MixerSection(
                 decks: decks.map(_deckId).toList(growable: false),
@@ -286,17 +361,53 @@ class _DeckPageState extends State<DeckPage> {
                     'value': value,
                   }),
                 ),
+                onGain: (deck, value) => unawaited(
+                  _sendMixer('set_gain', <String, dynamic>{
+                    'deck': deck,
+                    'value': value,
+                  }),
+                ),
+                onOutput: (output, on) => unawaited(
+                  _sendMixer('set_output', <String, dynamic>{
+                    'output': output,
+                    'on': on,
+                  }),
+                ),
+                onFxSelect: (deck, unit) => unawaited(
+                  _sendMixer('set_fx_unit', <String, dynamic>{
+                    'deck': deck,
+                    'unit': unit,
+                  }),
+                ),
               ),
-              const SizedBox(height: 12),
-              const LibraryPanel(
-                tracks: <LibraryTrack>[
-                  LibraryTrack(
-                    title: 'Dancehall Planet',
-                    artist: 'juicy-spicy.mix',
-                    bpm: 128,
-                  ),
-                ],
-              ),
+              if (widget.showLibrary) ...[
+                const SizedBox(height: 12),
+                const LibraryPanel(
+                  tracks: <LibraryTrack>[
+                    LibraryTrack(
+                      title: 'Dancehall Planet',
+                      artist: 'juicy-spicy.mix',
+                      album: 'Sunset Sessions',
+                      bpm: 128,
+                      duration: '3:42',
+                    ),
+                    LibraryTrack(
+                      title: 'Rakatakata',
+                      artist: 'Kafu Banton',
+                      album: 'Latino Mix',
+                      bpm: 136,
+                      duration: '4:08',
+                    ),
+                    LibraryTrack(
+                      title: 'La Cumbia de Don Mar',
+                      artist: 'Varios',
+                      album: 'Colección',
+                      bpm: 98,
+                      duration: '3:17',
+                    ),
+                  ],
+                ),
+              ],
             ],
           ),
         );

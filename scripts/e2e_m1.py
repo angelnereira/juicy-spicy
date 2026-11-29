@@ -257,12 +257,13 @@ def wait_for_port(port: int, daemon: subprocess.Popen, timeout: float,
     raise TimeoutError(f"el puerto {port} no respondió en {timeout}s ({last_error})")
 
 
-def start_mcp(errors: TailBuffer) -> tuple[subprocess.Popen, str]:
+def start_mcp(errors: TailBuffer, port: int = DEFAULT_PORT) -> tuple[subprocess.Popen, str]:
     binary = REPO_ROOT / "target" / "debug" / "juicy-mcp"
     if binary.is_file() and os.access(binary, os.X_OK):
-        cmd, origen = [str(binary)], str(binary.relative_to(REPO_ROOT))
+        cmd, origen = [str(binary), "--port", str(port)], str(binary.relative_to(REPO_ROOT))
     else:
-        cmd, origen = ["cargo", "run", "-p", "juicy-mcp", "--offline"], "cargo run -p juicy-mcp"
+        cmd = ["cargo", "run", "-p", "juicy-mcp", "--offline", "--", "--port", str(port)]
+        origen = "cargo run -p juicy-mcp"
     proc = subprocess.Popen(
         cmd,
         cwd=str(REPO_ROOT),
@@ -511,7 +512,7 @@ def main(argv: list[str] | None = None) -> int:
         client = JsonLineSocket(HOST, args.port)
         run_daemon_cases(report, client, demo_wav)
 
-        mcp, origen = start_mcp(mcp_errors)
+        mcp, origen = start_mcp(mcp_errors, args.port)
         print(f"MCP: {origen}")
         run_mcp_cases(report, mcp, mcp_errors, client)
     except Exception as exc:  # noqa: BLE001 - fallo de arranque = FAIL global
