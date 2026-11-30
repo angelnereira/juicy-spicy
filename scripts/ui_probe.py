@@ -2,7 +2,7 @@
 """UI probe de juicy-spicy: clic AT-SPI real -> estado del daemon por TCP.
 
 Conecta a la sesión accesible (Atspi.get_desktop(0)), localiza la ventana de la
-app Flutter, imprime el árbol de nodos (role/nombre, profundidad <= 6), busca las
+app Flutter, imprime el árbol de nodos (role/nombre, profundidad <= 16), busca las
 etiquetas semánticas por nombre exacto y, para los botones de play/pause,
 ejecuta `do_action(0)` y comprueba el snapshot del daemon en 127.0.0.1:8787.
 
@@ -39,7 +39,7 @@ DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 8787
 DEFAULT_SETTLE = 0.5
 READ_TIMEOUT = 5.0
-MAX_DEPTH = 6
+MAX_DEPTH = 16
 MAX_CHILDREN = 200
 MAX_NODES = 600
 EVIDENCE_MAX_CHARS = 2600

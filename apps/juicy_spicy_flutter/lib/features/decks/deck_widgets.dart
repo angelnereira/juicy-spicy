@@ -677,6 +677,9 @@ class DeckPanel extends StatelessWidget {
                   child: Semantics(
                     label: 'deck-$id-play',
                     button: true,
+                    // El nodo etiquetado puede recibir do_action() desde AT-SPI;
+                    // sin onTap, Flutter expone la etiqueta pero ninguna acción.
+                    onTap: onPlay,
                     child: PressFeedback(
                       child: FilledButton.icon(
                         key: Key('deck-$id-play'),
@@ -926,6 +929,9 @@ class DeckPanel extends StatelessWidget {
                   child: Semantics(
                     label: 'deck-$id-play',
                     button: true,
+                    // El nodo etiquetado puede recibir do_action() desde AT-SPI;
+                    // sin onTap, Flutter expone la etiqueta pero ninguna acción.
+                    onTap: onPlay,
                     child: PressFeedback(
                       child: FilledButton.icon(
                         key: Key('deck-$id-play'),
