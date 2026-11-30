@@ -130,11 +130,11 @@ el repo.
 M2 6/6, M3 9/9, M4 11/11, M5 10/10 (logs `-fix.log`). Sin secretos en logs; puertos liberados.
 
 **Queda PENDIENTE / con aviso (K-10):**
-- AT-SPI real: el probe sigue sin encontrar etiquetas porque la app instalada en
-  `~/.local/share/juicy-spicy/app` es un build anterior y el árbol se trunca en profundidad 6.
-  Las etiquetas están verificadas en el árbol semántico Flutter por tests; falta recompilar,
-  reiniciar la app y repetir `ui_probe.py` (no se hizo sin aprobación para no cerrar la sesión del
-  usuario).
+- AT-SPI real: **RESUELTO**. Se recompiló el bundle, se reiniciaron app y daemon con el mismo
+  entorno gráfico y se corrigió el probe (`MAX_DEPTH` 6 → 16 y `onTap` en `deck-N-play`).
+  `python3 scripts/ui_probe.py` → **5/5 PASS**: 9 etiquetas encontradas y clics AT-SPI que
+  cambian `playing` en el daemon (commit `02cc1bb`). Respaldo de la app anterior en
+  `/tmp/opencode/juicy-verify/app-backup-20261129-192023`.
 - Contraste AA y apariencia de texturas/animaciones: no medibles con `flutter test` (sin golden
   files); no se añadieron colores nuevos, se heredan del `ColorScheme` M3.
 - 48dp en hotcues de la fila compacta: se intentó y revirtió porque rompía el layout 1332×819;
