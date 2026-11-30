@@ -296,21 +296,28 @@ class _DeckPageState extends State<DeckPage> {
           children: [
             KeyedSubtree(
               key: const Key('bridge-connection'),
+              // Alias anidados: ambos nombres aparecen como nodos propios en
+              // el árbol AT-SPI. `explicitChildNodes` evita que se fusionen.
               child: Semantics(
-                label: 'bridge-connection',
+                label: 'bridge-status',
                 container: true,
-                child: Chip(
-                  avatar: Icon(
-                    connected ? Icons.link : Icons.link_off,
-                    size: 18,
-                    color: connected
-                        ? colors.onPrimaryContainer
-                        : colors.onErrorContainer,
+                explicitChildNodes: true,
+                child: Semantics(
+                  label: 'bridge-connection',
+                  container: true,
+                  child: Chip(
+                    avatar: Icon(
+                      connected ? Icons.link : Icons.link_off,
+                      size: 18,
+                      color: connected
+                          ? colors.onPrimaryContainer
+                          : colors.onErrorContainer,
+                    ),
+                    backgroundColor: connected
+                        ? colors.primaryContainer
+                        : colors.errorContainer,
+                    label: Text(connected ? 'Conectado' : 'Sin conexión'),
                   ),
-                  backgroundColor: connected
-                      ? colors.primaryContainer
-                      : colors.errorContainer,
-                  label: Text(connected ? 'Conectado' : 'Sin conexión'),
                 ),
               ),
             ),

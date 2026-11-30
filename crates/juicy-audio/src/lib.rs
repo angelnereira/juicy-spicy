@@ -540,9 +540,18 @@ impl CpalBackend {
         Ok(())
     }
 
-    /// Pausa la reproducción; conserva el cursor.
+    /// Pausa la reproducción; conserva el cursor y publica VU a cero.
+    ///
+    /// Al pausar el stream el callback de CPAL deja de ejecutarse, de modo que
+    /// `fill()` ya no puede publicar el silencio. Publicamos el cero aquí para
+    /// que el snapshot no congele el último nivel medido.
     pub fn stop(&mut self) -> Result<(), String> {
         self.playing.store(false, Ordering::SeqCst);
+        if let Some(pb) = self.playback_snapshot() {
+            for channel in 0..2 {
+                store_rms(&pb, channel, 0.0);
+            }
+        }
         if let Some(stream) = self.stream.as_ref() {
             stream.pause().map_err(|e| format!("no se pudo pausar el stream: {e}"))?;
         }
@@ -831,6 +840,28 @@ mod tests {
         pb.playing.store(false, Ordering::SeqCst);
         fill(&mut buffer, &Some(pb), 2, 44_100);
         assert_eq!(backend.rms(), [0.0, 0.0], "al parar, silencio y VU a cero");
+    }
+
+    #[test]
+    fn stop_publishes_zero_vu_without_a_callback() {
+        let mut backend = CpalBackend::new();
+        backend
+            .load(AudioClip {
+                sample_rate: 44_100,
+                channels: 2,
+                samples: vec![0.5, 0.5],
+            })
+            .unwrap();
+        let pb = backend.playback_snapshot().unwrap();
+        pb.playing.store(true, Ordering::SeqCst);
+        let mut buffer = [0.0f32; 4];
+        fill(&mut buffer, &Some(pb), 2, 44_100);
+        assert!(backend.rms()[0] > 0.0, "debe haber nivel antes de pausar");
+
+        // Sin stream abierto, el callback no corre: stop() debe publicar el
+        // cero por su cuenta para que el snapshot no congele el último nivel.
+        backend.stop().unwrap();
+        assert_eq!(backend.rms(), [0.0, 0.0], "VU debe caer al pausar sin stream");
     }
 
     #[test]

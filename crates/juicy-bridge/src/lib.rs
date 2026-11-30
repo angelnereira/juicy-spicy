@@ -1086,16 +1086,35 @@ fn load_clip_in_deck(
     result
 }
 
-/// Copia el nivel RMS real de cada backend al snapshot. Se ejecuta al inicio
-/// de cada petición, sin eventos: el VU lo mide el callback de CPAL sobre las
-/// muestras de salida y nunca se calcula a partir del BPM.
+/// Copia al snapshot el nivel RMS real y el cursor del backend de cada deck.
+/// Se ejecuta al inicio de cada petición: el VU lo mide el callback de CPAL
+/// sobre las muestras de salida y nunca se calcula a partir del BPM; la
+/// posición viene del cursor real del dispositivo, que es la fuente de verdad.
+/// Solo emite `DeckPositionChanged` cuando la posición cambió de verdad.
 fn sync_vu(state: &AppState, backends: &DeckBackends) {
-    let levels: Vec<(u8, [f32; 2])> = backends
+    let levels: Vec<(u8, [f32; 2], u64)> = backends
         .lock()
-        .map(|map| map.iter().map(|(deck, backend)| (*deck, backend.rms())).collect())
+        .map(|map| {
+            map.iter()
+                .map(|(deck, backend)| (*deck, backend.rms(), backend.cursor() as u64))
+                .collect()
+        })
         .unwrap_or_default();
-    for (deck, vu) in levels {
+    if levels.is_empty() {
+        return;
+    }
+    let current = state.snapshot();
+    for (deck, vu, cursor) in levels {
         state.set_vu(deck, vu);
+        let known = current
+            .decks
+            .iter()
+            .find(|item| item.id == deck)
+            .map(|item| item.position_frames);
+        if known != Some(cursor) {
+            // El error solo puede venir de un deck inexistente en el estado.
+            let _ = state.set_position_frames(deck, cursor);
+        }
     }
 }
 

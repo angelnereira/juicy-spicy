@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 
 import '../../services/bridge.dart';
+import '../../ui_tokens.dart';
 import '../decks/deck_widgets.dart';
 import '../decks/deck_page.dart';
 
@@ -103,7 +104,11 @@ class MicAuxPage extends StatefulWidget {
 }
 
 class _MicAuxPageState extends State<MicAuxPage> {
-  final Map<String, double> _gain = <String, double>{'MIC': 0.5, 'AUX': 0.5};
+  // Centro del recorrido: el fader MIC/AUX arranca neutro, como el crossfader.
+  final Map<String, double> _gain = <String, double>{
+    'MIC': JuicyMetrics.neutral,
+    'AUX': JuicyMetrics.neutral,
+  };
   final Set<String> _enabled = <String>{};
 
   Future<void> _setGain(String channel, double value) async {
@@ -172,7 +177,7 @@ class _MicAuxPageState extends State<MicAuxPage> {
                 container: true,
                 child: Slider(
                   key: Key('${channel.toLowerCase()}-gain'),
-                  value: _gain[channel] ?? 0.5,
+                  value: _gain[channel] ?? JuicyMetrics.neutral,
                   onChanged: (value) => setState(() => _gain[channel] = value),
                   onChangeEnd: (value) => unawaited(_setGain(channel, value)),
                 ),

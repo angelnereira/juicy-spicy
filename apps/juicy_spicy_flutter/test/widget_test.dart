@@ -1,6 +1,8 @@
 import 'dart:async';
+import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:juicy_spicy/app.dart';
 import 'package:juicy_spicy/features/decks/deck_page.dart';
@@ -13,6 +15,7 @@ import 'package:juicy_spicy/features/settings/settings_page.dart';
 import 'package:juicy_spicy/services/bridge.dart';
 import 'package:juicy_spicy/services/ytmusic.dart';
 import 'package:juicy_spicy/theme.dart';
+import 'package:juicy_spicy/ui_tokens.dart';
 
 /// Doble de [BridgeLike]: registra comandos y emite estados sin abrir sockets.
 class FakeBridge implements BridgeLike {
@@ -545,41 +548,42 @@ void main() {
     expect(find.byKey(const Key('mixer-notice')), findsOneWidget);
   });
 
-  testWidgets('los stems envían stem_set con deck, stem, gain, intensity y on', (
-    tester,
-  ) async {
-    final semantics = tester.ensureSemantics();
-    final fake = FakeBridge(state: snapshot());
-    await tester.pumpWidget(wrap(DeckPage(bridge: fake)));
-    await tester.pumpAndSettle();
+  testWidgets(
+    'los stems envían stem_set con deck, stem, gain, intensity y on',
+    (tester) async {
+      final semantics = tester.ensureSemantics();
+      final fake = FakeBridge(state: snapshot());
+      await tester.pumpWidget(wrap(DeckPage(bridge: fake)));
+      await tester.pumpAndSettle();
 
-    expect(find.bySemanticsLabel('stem-1-voice'), findsOneWidget);
-    expect(find.bySemanticsLabel('stem-2-percussion'), findsOneWidget);
+      expect(find.bySemanticsLabel('stem-1-voice'), findsOneWidget);
+      expect(find.bySemanticsLabel('stem-2-percussion'), findsOneWidget);
 
-    final finder = find.byKey(const Key('stem-1-voice-toggle'));
-    await tester.ensureVisible(finder);
-    await tester.pumpAndSettle();
-    await tester.tap(finder);
-    await tester.pumpAndSettle();
+      final finder = find.byKey(const Key('stem-1-voice-toggle'));
+      await tester.ensureVisible(finder);
+      await tester.pumpAndSettle();
+      await tester.tap(finder);
+      await tester.pumpAndSettle();
 
-    final calls = fake.callsTo('stem_set');
-    expect(calls, hasLength(1));
-    expect(calls.single.params, <String, dynamic>{
-      'deck': 1,
-      'stem': 'voice',
-      'gain': 0.5,
-      'intensity': 0.5,
-      'on': true,
-    });
+      final calls = fake.callsTo('stem_set');
+      expect(calls, hasLength(1));
+      expect(calls.single.params, <String, dynamic>{
+        'deck': 1,
+        'stem': 'voice',
+        'gain': 0.5,
+        'intensity': 0.5,
+        'on': true,
+      });
 
-    final bass = find.byKey(const Key('stem-2-bass-toggle'));
-    await tester.ensureVisible(bass);
-    await tester.pumpAndSettle();
-    await tester.tap(bass);
-    await tester.pumpAndSettle();
-    expect(fake.callsTo('stem_set').last.params?['stem'], 'bass');
-    semantics.dispose();
-  });
+      final bass = find.byKey(const Key('stem-2-bass-toggle'));
+      await tester.ensureVisible(bass);
+      await tester.pumpAndSettle();
+      await tester.tap(bass);
+      await tester.pumpAndSettle();
+      expect(fake.callsTo('stem_set').last.params?['stem'], 'bass');
+      semantics.dispose();
+    },
+  );
 
   testWidgets('Importar carpeta envía db_import_folder con la ruta', (
     tester,
@@ -928,10 +932,7 @@ void main() {
     expect(calls.single.params, containsPair('deck', 1));
     expect(calls.single.params, containsPair('stem', 'voice'));
     expect(calls.single.params?['intensity'], greaterThan(0.5));
-    expect(
-      calls.single.params?['gain'],
-      calls.single.params?['intensity'],
-    );
+    expect(calls.single.params?['gain'], calls.single.params?['intensity']);
   });
 
   testWidgets('la búsqueda envía folder_path y search en db_query', (
@@ -958,7 +959,10 @@ void main() {
     expect(calls, isNotEmpty);
     final filters = calls.last.params?['filters'] as Map;
     expect(filters, containsPair('search', 'Rakatakata'));
-    expect(filters, containsPair('folder_path', LibraryPanel.defaultImportPath));
+    expect(
+      filters,
+      containsPair('folder_path', LibraryPanel.defaultImportPath),
+    );
     expect(find.byKey(const Key('library-folder-chip')), findsOneWidget);
     expect(find.byKey(const Key('library-result-count')), findsOneWidget);
     semantics.dispose();
@@ -983,7 +987,10 @@ void main() {
     final filters = calls.last.params?['filters'] as Map;
     expect(filters, isNot(containsPair('folder_path', anything)));
     expect(find.byKey(const Key('library-notice')), findsOneWidget);
-    expect(find.textContaining('Filtro de carpeta aplicado localmente'), findsOneWidget);
+    expect(
+      find.textContaining('Filtro de carpeta aplicado localmente'),
+      findsOneWidget,
+    );
     expect(find.byKey(const Key('library-table')), findsOneWidget);
   });
 
@@ -1007,13 +1014,110 @@ void main() {
     );
     await tester.pumpAndSettle();
 
-    await tester.enterText(find.byKey(const Key('library-search')), 'estribillo');
+    await tester.enterText(
+      find.byKey(const Key('library-search')),
+      'estribillo',
+    );
     await tester.pumpAndSettle();
     expect(find.byKey(const Key('library-track-1')), findsOneWidget);
 
-    await tester.enterText(find.byKey(const Key('library-search')), 'reggaeton');
+    await tester.enterText(
+      find.byKey(const Key('library-search')),
+      'reggaeton',
+    );
     await tester.pumpAndSettle();
     expect(find.byKey(const Key('library-track-1')), findsOneWidget);
+  });
+
+  test('el neutro de la perilla cae exactamente en el centro del arco', () {
+    final angle = AnalogKnob.indicatorAngle(JuicyMetrics.neutral);
+    // Arco de 270° que empieza a 0.75π: su punto medio es 1.5π (12 en punto).
+    expect(angle, closeTo(1.5 * math.pi, 1e-12));
+    expect(math.cos(angle), closeTo(0.0, 1e-12));
+    expect(math.sin(angle), closeTo(-1.0, 1e-12));
+  });
+
+  testWidgets('mixer y crossfader arrancan neutros; el teclado mueve el knob', (
+    tester,
+  ) async {
+    final fake = FakeBridge(state: snapshot());
+    await tester.pumpWidget(wrap(DeckPage(bridge: fake)));
+    await tester.pumpAndSettle();
+
+    final cross = tester.widget<Slider>(find.byKey(const Key('crossfader')));
+    expect(cross.value, JuicyMetrics.neutral);
+    for (final id in const <int>[1, 2]) {
+      final knob = tester.widget<AnalogKnob>(find.byKey(Key('knob-$id-gain')));
+      expect(knob.value, JuicyMetrics.neutral);
+      expect(knob.resetValue, JuicyMetrics.neutral);
+    }
+
+    // Alternativa no gestual: foco de teclado en el knob de GAIN.
+    final finder = find.byKey(const Key('knob-1-gain'));
+    await tester.ensureVisible(finder);
+    await tester.pumpAndSettle();
+    final focusFinder = find.descendant(
+      of: finder,
+      matching: find.byType(Focus),
+    );
+    expect(focusFinder, findsOneWidget);
+    final node = tester.widget<Focus>(focusFinder).focusNode;
+    expect(node, isNotNull);
+    node!.requestFocus();
+    await tester.pump();
+    await tester.sendKeyEvent(LogicalKeyboardKey.arrowUp);
+    await tester.pumpAndSettle();
+
+    final calls = fake.callsTo('set_gain');
+    expect(calls, isNotEmpty);
+    expect(calls.last.params?['value'], greaterThan(JuicyMetrics.neutral));
+  });
+
+  testWidgets('el probe encuentra todos los alias semánticos', (tester) async {
+    final semantics = tester.ensureSemantics();
+    final fake = FakeBridge(
+      state: snapshot(track: 'demo.wav', track2: 'otra.wav'),
+    );
+    await tester.pumpWidget(wrap(DeckPage(bridge: fake)));
+    await tester.pumpAndSettle();
+
+    for (final label in const <String>[
+      'deck-1-play',
+      'deck-2-play',
+      'deck-1-bpm',
+      'deck-2-bpm',
+      'crossfader',
+      'deck-1-track',
+      'deck-2-track',
+      'bridge-status',
+      'bridge-connection',
+      'load-demo',
+    ]) {
+      expect(
+        find.bySemanticsLabel(label),
+        findsOneWidget,
+        reason: 'falta la etiqueta $label en el árbol semántico',
+      );
+    }
+    semantics.dispose();
+  });
+
+  testWidgets('JuicyMotion anula las animaciones con movimiento reducido', (
+    tester,
+  ) async {
+    Duration? captured;
+    await tester.pumpWidget(
+      MediaQuery(
+        data: const MediaQueryData(disableAnimations: true),
+        child: Builder(
+          builder: (context) {
+            captured = JuicyMotion.of(context);
+            return const SizedBox.shrink();
+          },
+        ),
+      ),
+    );
+    expect(captured, Duration.zero);
   });
 }
 

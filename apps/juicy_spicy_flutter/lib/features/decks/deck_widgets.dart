@@ -4,6 +4,7 @@ import 'dart:math' as math;
 import 'package:flutter/material.dart';
 
 import '../../services/bridge.dart';
+import '../../ui_tokens.dart';
 import 'analog_knob.dart';
 
 /// Ids de los dos decks de la mesa. El snapshot del daemon puede traer más;
@@ -363,9 +364,18 @@ class VuMeter extends StatelessWidget {
       label: label,
       container: true,
       child: ExcludeSemantics(
-        child: CustomPaint(
-          key: Key(label),
-          painter: _VuPainter(colors: colors, level: level.clamp(0.0, 1.0)),
+        child: TweenAnimationBuilder<double>(
+          tween: Tween<double>(
+            begin: level.clamp(0.0, 1.0),
+            end: level.clamp(0.0, 1.0),
+          ),
+          duration: JuicyMotion.of(context),
+          curve: JuicyMotion.curve,
+          builder: (context, animated, child) => CustomPaint(
+            key: Key(label),
+            painter: _VuPainter(colors: colors, level: animated),
+            child: child,
+          ),
           child: const SizedBox(width: double.infinity, height: 12),
         ),
       ),
@@ -384,6 +394,12 @@ class _VuPainter extends CustomPainter {
     const segments = 10;
     final step = size.width / segments;
     final lit = (level * segments).round();
+
+    // Fondo local derivado del tema: textura sutil bajo los segmentos.
+    canvas.drawRect(
+      Offset.zero & size,
+      Paint()..color = colors.onSurface.withValues(alpha: 0.06),
+    );
 
     for (var index = 0; index < segments; index++) {
       final color = index >= lit
@@ -546,8 +562,9 @@ class DeckPanel extends StatelessWidget {
 
     return Card(
       clipBehavior: Clip.antiAlias,
-      child: Padding(
-        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+      child: SurfaceTexture(
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           mainAxisSize: MainAxisSize.min,
@@ -571,12 +588,19 @@ class DeckPanel extends StatelessWidget {
                   Icon(Icons.play_circle_fill, size: 16, color: colors.primary),
               ],
             ),
-            Text(
-              trackLabel,
-              key: Key('track-$id'),
-              style: theme.textTheme.labelSmall,
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
+            Semantics(
+              label: 'deck-$id-track',
+              container: true,
+              // Sin esto el label del Text se fusiona y el nombre exacto
+              // `deck-N-track` no aparece en el árbol AT-SPI.
+              explicitChildNodes: true,
+              child: Text(
+                trackLabel,
+                key: Key('track-$id'),
+                style: theme.textTheme.labelSmall,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+              ),
             ),
             Waveform(
               id: id,
@@ -653,21 +677,23 @@ class DeckPanel extends StatelessWidget {
                   child: Semantics(
                     label: 'deck-$id-play',
                     button: true,
-                    child: FilledButton.icon(
-                      key: Key('deck-$id-play'),
-                      onPressed: onPlay,
-                      icon: Icon(
-                        playing ? Icons.pause : Icons.play_arrow,
-                        size: 16,
-                      ),
-                      label: Text(
-                        playing ? 'PAUSE' : 'PLAY',
-                        style: theme.textTheme.labelSmall,
-                      ),
-                      style: FilledButton.styleFrom(
-                        padding: EdgeInsets.zero,
-                        minimumSize: const Size(64, 24),
-                        tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                    child: PressFeedback(
+                      child: FilledButton.icon(
+                        key: Key('deck-$id-play'),
+                        onPressed: onPlay,
+                        icon: Icon(
+                          playing ? Icons.pause : Icons.play_arrow,
+                          size: 16,
+                        ),
+                        label: Text(
+                          playing ? 'PAUSE' : 'PLAY',
+                          style: theme.textTheme.labelSmall,
+                        ),
+                        style: FilledButton.styleFrom(
+                          padding: EdgeInsets.zero,
+                          minimumSize: const Size(64, 24),
+                          tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                        ),
                       ),
                     ),
                   ),
@@ -676,24 +702,28 @@ class DeckPanel extends StatelessWidget {
                 Semantics(
                   label: 'deck-$id-cue',
                   button: true,
-                  child: OutlinedButton.icon(
-                    key: Key('deck-$id-cue'),
-                    onPressed: onCue,
-                    icon: const Icon(Icons.flash_on, size: 14),
-                    label: Text('CUE', style: theme.textTheme.labelSmall),
-                    style: buttonStyle,
+                  child: PressFeedback(
+                    child: OutlinedButton.icon(
+                      key: Key('deck-$id-cue'),
+                      onPressed: onCue,
+                      icon: const Icon(Icons.flash_on, size: 14),
+                      label: Text('CUE', style: theme.textTheme.labelSmall),
+                      style: buttonStyle,
+                    ),
                   ),
                 ),
                 const SizedBox(width: 4),
                 Semantics(
                   label: 'deck-$id-sync',
                   button: true,
-                  child: OutlinedButton.icon(
-                    key: Key('deck-$id-sync'),
-                    onPressed: onSync,
-                    icon: const Icon(Icons.sync, size: 14),
-                    label: Text('SYNC', style: theme.textTheme.labelSmall),
-                    style: buttonStyle,
+                  child: PressFeedback(
+                    child: OutlinedButton.icon(
+                      key: Key('deck-$id-sync'),
+                      onPressed: onSync,
+                      icon: const Icon(Icons.sync, size: 14),
+                      label: Text('SYNC', style: theme.textTheme.labelSmall),
+                      style: buttonStyle,
+                    ),
                   ),
                 ),
               ],
@@ -763,6 +793,7 @@ class DeckPanel extends StatelessWidget {
             ),
           ],
         ),
+        ),
       ),
     );
   }
@@ -772,8 +803,9 @@ class DeckPanel extends StatelessWidget {
 
     return Card(
       clipBehavior: Clip.antiAlias,
-      child: Padding(
-        padding: const EdgeInsets.all(16),
+      child: SurfaceTexture(
+        child: Padding(
+          padding: const EdgeInsets.all(16),
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
@@ -797,12 +829,17 @@ class DeckPanel extends StatelessWidget {
               ],
             ),
             const SizedBox(height: 8),
-            Text(
-              trackLabel,
-              key: Key('track-$id'),
-              style: theme.textTheme.bodyMedium,
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
+            Semantics(
+              label: 'deck-$id-track',
+              container: true,
+              explicitChildNodes: true,
+              child: Text(
+                trackLabel,
+                key: Key('track-$id'),
+                style: theme.textTheme.bodyMedium,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+              ),
             ),
             const SizedBox(height: 8),
             Waveform(
@@ -889,11 +926,19 @@ class DeckPanel extends StatelessWidget {
                   child: Semantics(
                     label: 'deck-$id-play',
                     button: true,
-                    child: FilledButton.icon(
-                      key: Key('deck-$id-play'),
-                      onPressed: onPlay,
-                      icon: Icon(playing ? Icons.pause : Icons.play_arrow),
-                      label: Text(playing ? 'PAUSE' : 'PLAY'),
+                    child: PressFeedback(
+                      child: FilledButton.icon(
+                        key: Key('deck-$id-play'),
+                        onPressed: onPlay,
+                        icon: Icon(playing ? Icons.pause : Icons.play_arrow),
+                        label: Text(playing ? 'PAUSE' : 'PLAY'),
+                        style: FilledButton.styleFrom(
+                          minimumSize: const Size(
+                            64,
+                            JuicyMetrics.minTouchTarget,
+                          ),
+                        ),
+                      ),
                     ),
                   ),
                 ),
@@ -902,11 +947,13 @@ class DeckPanel extends StatelessWidget {
                   child: Semantics(
                     label: 'deck-$id-cue',
                     button: true,
-                    child: OutlinedButton.icon(
-                      key: Key('deck-$id-cue'),
-                      onPressed: onCue,
-                      icon: const Icon(Icons.flash_on),
-                      label: const Text('CUE'),
+                    child: PressFeedback(
+                      child: OutlinedButton.icon(
+                        key: Key('deck-$id-cue'),
+                        onPressed: onCue,
+                        icon: const Icon(Icons.flash_on),
+                        label: const Text('CUE'),
+                      ),
                     ),
                   ),
                 ),
@@ -915,11 +962,13 @@ class DeckPanel extends StatelessWidget {
                   child: Semantics(
                     label: 'deck-$id-sync',
                     button: true,
-                    child: FilledButton.tonalIcon(
-                      key: Key('deck-$id-sync'),
-                      onPressed: onSync,
-                      icon: const Icon(Icons.sync),
-                      label: const Text('SYNC'),
+                    child: PressFeedback(
+                      child: FilledButton.tonalIcon(
+                        key: Key('deck-$id-sync'),
+                        onPressed: onSync,
+                        icon: const Icon(Icons.sync),
+                        label: const Text('SYNC'),
+                      ),
                     ),
                   ),
                 ),
@@ -930,6 +979,7 @@ class DeckPanel extends StatelessWidget {
             const SizedBox(height: 8),
             _loops(context),
           ],
+        ),
         ),
       ),
     );
@@ -977,17 +1027,27 @@ class _MixerSectionState extends State<MixerSection> {
   static const List<String> _outputs = <String>['MAIN', 'BOOTH', 'HEAD'];
   static const List<int> _fxUnits = <int>[1, 2, 3, 4];
 
-  double _crossfader = 0.5;
-  final Map<int, double> _channels = <int, double>{1: 0.8, 2: 0.8};
-  final Map<int, double> _gains = <int, double>{1: 0.5, 2: 0.5};
+  // Todos los controles arrancan en el centro del recorrido. El protocolo
+  // recibe el valor que el usuario elige; el neutro no se envía hasta que hay
+  // interacción, igual que antes.
+  double _crossfader = JuicyMetrics.neutral;
+  final Map<int, double> _channels = <int, double>{
+    1: JuicyMetrics.neutral,
+    2: JuicyMetrics.neutral,
+  };
+  final Map<int, double> _gains = <int, double>{
+    1: JuicyMetrics.neutral,
+    2: JuicyMetrics.neutral,
+  };
   final Map<String, double> _eq = <String, double>{};
   final Map<int, double> _filters = <int, double>{};
   final Set<String> _enabledOutputs = <String>{'MAIN'};
   final Map<int, int> _fxSelection = <int, int>{1: 1, 2: 1};
 
-  double _eqValue(int deck, String band) => _eq['$deck-$band'] ?? 0.5;
+  double _eqValue(int deck, String band) =>
+      _eq['$deck-$band'] ?? JuicyMetrics.neutral;
 
-  double _filterValue(int deck) => _filters[deck] ?? 0.5;
+  double _filterValue(int deck) => _filters[deck] ?? JuicyMetrics.neutral;
 
   /// Perilla con la etiqueta/Key nueva (`knob-N-*`) y, cuando existía, la
   /// etiqueta/Key previa (`deck-N-gain`, `deck-N-eq-hi`, ...). Así se conserva
@@ -1055,7 +1115,7 @@ class _MixerSectionState extends State<MixerSection> {
                 deck: deck,
                 band: 'gain',
                 caption: 'GAIN',
-                value: _gains[deck] ?? 0.5,
+                value: _gains[deck] ?? JuicyMetrics.neutral,
                 dimension: 40,
                 legacyLabel: 'deck-$deck-gain',
                 legacyKey: Key('deck-$deck-gain'),
@@ -1097,7 +1157,7 @@ class _MixerSectionState extends State<MixerSection> {
             container: true,
             child: Slider(
               key: Key('deck-$deck-fader'),
-              value: _channels[deck] ?? 0.8,
+              value: _channels[deck] ?? JuicyMetrics.neutral,
               onChanged: (value) => setState(() => _channels[deck] = value),
               onChangeEnd: (value) => widget.onChannel(deck, value),
             ),
@@ -1105,7 +1165,7 @@ class _MixerSectionState extends State<MixerSection> {
           Text('VOL', style: theme.textTheme.labelSmall),
           VuMeter(
             id: deck,
-            level: _channels[deck] ?? 0.8,
+            level: _channels[deck] ?? JuicyMetrics.neutral,
             semanticLabel: 'channel-$deck-vu',
           ),
         ],
@@ -1213,8 +1273,10 @@ class _MixerSectionState extends State<MixerSection> {
       container: true,
       child: Card(
         key: const Key('mixer-section'),
-        child: Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
+        clipBehavior: Clip.antiAlias,
+        child: SurfaceTexture(
+          child: Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.stretch,
             mainAxisSize: MainAxisSize.min,
@@ -1246,7 +1308,7 @@ class _MixerSectionState extends State<MixerSection> {
                                 deck: deck,
                                 band: 'gain',
                                 caption: 'GAIN',
-                                value: _gains[deck] ?? 0.5,
+                                value: _gains[deck] ?? JuicyMetrics.neutral,
                                 dimension: 28,
                                 legacyLabel: 'deck-$deck-gain',
                                 legacyKey: Key('deck-$deck-gain'),
@@ -1294,7 +1356,7 @@ class _MixerSectionState extends State<MixerSection> {
                                 child: compactSlider(
                                   key: Key('deck-$deck-fader'),
                                   label: 'deck-$deck-fader',
-                                  value: _channels[deck] ?? 0.8,
+                                  value: _channels[deck] ?? JuicyMetrics.neutral,
                                   onChanged: (value) =>
                                       setState(() => _channels[deck] = value),
                                   onChangeEnd: (value) =>
@@ -1330,6 +1392,7 @@ class _MixerSectionState extends State<MixerSection> {
             ],
           ),
         ),
+        ),
       ),
     );
   }
@@ -1342,8 +1405,10 @@ class _MixerSectionState extends State<MixerSection> {
       container: true,
       child: Card(
         key: const Key('mixer-section'),
-        child: Padding(
-          padding: const EdgeInsets.all(16),
+        clipBehavior: Clip.antiAlias,
+        child: SurfaceTexture(
+          child: Padding(
+            padding: const EdgeInsets.all(16),
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
@@ -1375,6 +1440,7 @@ class _MixerSectionState extends State<MixerSection> {
               const SizedBox(height: 8),
               _fxSelectors(),
             ],
+          ),
           ),
         ),
       ),

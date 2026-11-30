@@ -2,13 +2,20 @@ import 'dart:math' as math;
 
 import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
+
+import '../../ui_tokens.dart';
 
 /// Perilla analógica normalizada (0..1) para la sección de ecualizador/filtro.
 ///
 /// El dibujo sale de un [CustomPainter] y **toda** la paleta proviene del
-/// [ColorScheme] del tema: no se declaran colores ni radios literales. Los
-/// gestos son vertical (arriba aumenta), rueda del ratón y doble toque para
-/// volver a [resetValue].
+/// [ColorScheme] del tema: no se declaran colores ni radios literales.
+///
+/// Gestos conservados: arrastre vertical (arriba aumenta), rueda del ratón y
+/// doble toque para volver a [resetValue] (el centro del recorrido).
+/// Alternativas no gestuales: acciones `Semantics` de subir/bajar, foco de
+/// teclado (flechas, Inicio/Fin y Enter/Espacio para recentrar). No se añade
+/// scrubbing: el valor sigue siendo un control discreto accesible.
 class AnalogKnob extends StatefulWidget {
   const AnalogKnob({
     super.key,
@@ -17,7 +24,7 @@ class AnalogKnob extends StatefulWidget {
     this.onChangeEnd,
     this.semanticsLabel,
     this.dimension = 36,
-    this.resetValue = 0.5,
+    this.resetValue = JuicyMetrics.neutral,
   });
 
   /// Valor normalizado del control. Lo interpreta el padre (no se guarda
@@ -40,16 +47,30 @@ class AnalogKnob extends StatefulWidget {
   /// Valor al que vuelve el doble toque (neutro de ganancia/EQ/filtro).
   final double resetValue;
 
+  /// Ángulo de la marca indicadora. Se expone para verificar sin goldens que
+  /// el valor neutro cae exactamente en el centro del arco (12 en punto).
+  static double indicatorAngle(double value) =>
+      _AnalogKnobPainter.indicatorAngle(value);
+
   @override
   State<AnalogKnob> createState() => _AnalogKnobState();
 }
 
 class _AnalogKnobState extends State<AnalogKnob> {
+  /// Nodo estable para que el foco de teclado sea verificable y persistente.
+  final FocusNode _focusNode = FocusNode();
+
   /// Vista previa local: hace que la perilla responda aunque el padre no
   /// reconstruya durante el gesto. Se limpia cuando el padre publica su valor.
   double? _preview;
   double? _dragStartY;
   double? _dragStartValue;
+
+  @override
+  void dispose() {
+    _focusNode.dispose();
+    super.dispose();
+  }
 
   double get _displayed => (_preview ?? widget.value).clamp(0.0, 1.0);
 
@@ -99,7 +120,33 @@ class _AnalogKnobState extends State<AnalogKnob> {
     _apply(_displayed + direction * _step, commit: true);
   }
 
-  void _onDoubleTap() => _apply(widget.resetValue.clamp(0.0, 1.0), commit: true);
+  void _onDoubleTap() =>
+      _apply(widget.resetValue.clamp(0.0, 1.0), commit: true);
+
+  /// Control por teclado: misma semántica que el arrastre, sin puntero.
+  KeyEventResult _onKeyEvent(FocusNode node, KeyEvent event) {
+    if (event is! KeyDownEvent && event is! KeyRepeatEvent) {
+      return KeyEventResult.ignored;
+    }
+    final key = event.logicalKey;
+    if (key == LogicalKeyboardKey.arrowUp ||
+        key == LogicalKeyboardKey.arrowRight) {
+      _apply(_displayed + _step, commit: true);
+    } else if (key == LogicalKeyboardKey.arrowDown ||
+        key == LogicalKeyboardKey.arrowLeft) {
+      _apply(_displayed - _step, commit: true);
+    } else if (key == LogicalKeyboardKey.home) {
+      _apply(0.0, commit: true);
+    } else if (key == LogicalKeyboardKey.end) {
+      _apply(1.0, commit: true);
+    } else if (key == LogicalKeyboardKey.enter ||
+        key == LogicalKeyboardKey.space) {
+      _onDoubleTap();
+    } else {
+      return KeyEventResult.ignored;
+    }
+    return KeyEventResult.handled;
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -117,18 +164,28 @@ class _AnalogKnobState extends State<AnalogKnob> {
       onDecrease: () => _apply(value - _step, commit: true),
       child: Listener(
         onPointerSignal: _onPointerSignal,
-        child: GestureDetector(
-          behavior: HitTestBehavior.opaque,
-          onVerticalDragStart: _onDragStart,
-          onVerticalDragUpdate: _onDragUpdate,
-          onVerticalDragEnd: _onDragEnd,
-          onDoubleTap: _onDoubleTap,
-          child: SizedBox.square(
-            dimension: widget.dimension,
-            child: CustomPaint(
-              painter: _AnalogKnobPainter(
-                colors: Theme.of(context).colorScheme,
-                value: value,
+        child: Focus(
+          focusNode: _focusNode,
+          onKeyEvent: _onKeyEvent,
+          child: GestureDetector(
+            behavior: HitTestBehavior.opaque,
+            onVerticalDragStart: _onDragStart,
+            onVerticalDragUpdate: _onDragUpdate,
+            onVerticalDragEnd: _onDragEnd,
+            onDoubleTap: _onDoubleTap,
+            child: SizedBox.square(
+              dimension: widget.dimension,
+              // Suavizado acotado: respeta `MediaQuery.disableAnimations`.
+              child: TweenAnimationBuilder<double>(
+                tween: Tween<double>(begin: value, end: value),
+                duration: JuicyMotion.of(context),
+                curve: JuicyMotion.curve,
+                builder: (context, animated, child) => CustomPaint(
+                  painter: _AnalogKnobPainter(
+                    colors: Theme.of(context).colorScheme,
+                    value: animated,
+                  ),
+                ),
               ),
             ),
           ),
@@ -146,6 +203,10 @@ class _AnalogKnobPainter extends CustomPainter {
   /// Arco de 270° empezando abajo-izquierda, como una perilla de mezclador.
   static const double _startAngle = math.pi * 0.75;
   static const double _sweepAngle = math.pi * 1.5;
+
+  /// El neutro (0.5) cae a 1.5π: marca vertical hacia arriba, centro del arco.
+  static double indicatorAngle(double value) =>
+      _startAngle + _sweepAngle * value.clamp(0.0, 1.0);
 
   final ColorScheme colors;
   final double value;
@@ -181,7 +242,11 @@ class _AnalogKnobPainter extends CustomPainter {
         ).createShader(body),
     );
     final face = radius * 0.84;
-    canvas.drawCircle(center, face, Paint()..color = colors.surfaceContainerHigh);
+    canvas.drawCircle(
+      center,
+      face,
+      Paint()..color = colors.surfaceContainerHigh,
+    );
     canvas.drawCircle(
       center,
       face,
@@ -212,8 +277,8 @@ class _AnalogKnobPainter extends CustomPainter {
       arcPaint..color = colors.primary,
     );
 
-    // Marca de valor.
-    final angle = _startAngle + _sweepAngle * fraction;
+    // Marca de valor (misma función que expone [AnalogKnob.indicatorAngle]).
+    final angle = indicatorAngle(fraction);
     final direction = Offset(math.cos(angle), math.sin(angle));
     canvas.drawLine(
       center + direction * (radius * 0.34),
@@ -226,7 +291,11 @@ class _AnalogKnobPainter extends CustomPainter {
 
     // Tapa central.
     final cap = radius * 0.3;
-    canvas.drawCircle(center, cap, Paint()..color = colors.surfaceContainerLowest);
+    canvas.drawCircle(
+      center,
+      cap,
+      Paint()..color = colors.surfaceContainerLowest,
+    );
     canvas.drawCircle(
       center,
       cap,
