@@ -119,6 +119,12 @@ fila compacta siguen sin cerrar.
 
 ## 8. Estado actual al iniciar la ruta
 
+> **Actualización 2026-11-30 (sello `EV-65eedb4-20261130`):** ejecutados F0 (verdad documental),
+> F1.2 (espejo Go), F2/F3 (waveform de 64 picos). Cifras vigentes: **156 Rust / 44 Flutter**,
+> Go limpio, E2E 46/46 y `ui_probe` 5/5. Evidencia persistente en
+> `~/.local/share/juicy-spicy/evidence/20261130-65eedb4/`. Sigue PENDIENTE F2 (jog/scratch,
+> selector de skin propio) y BLOQUEADOS demucs, MIDI físico, Android/Windows y OAuth.
+
 Rust 153 tests verdes · Flutter 40/40 y `analyze` limpio · Go `test`/`vet` limpios · E2E M1–M5
 46/46 · `ui_probe` 5/5 con AT-SPI real tras reinicio de la app · audio real verificado con el MP3
 local del usuario (RMS 2084 en el sink) · 5 referencias de YouTube registradas como **metadatos**

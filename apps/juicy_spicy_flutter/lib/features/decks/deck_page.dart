@@ -47,6 +47,15 @@ class _DeckPageState extends State<DeckPage> {
   StreamSubscription<bool>? _connectionSub;
   BridgeState? _state;
   final Map<int, double> _localBpm = <int, double>{};
+
+  /// Picos reales publicados por `get_analysis`, por deck. Si no hay análisis
+  /// usable la entrada se elimina y el waveform usa su fallback sintético.
+  final Map<int, List<double>> _waveformPeaks = <int, List<double>>{};
+
+  /// Última ruta analizada por deck: evita repetir `get_analysis` en cada
+  /// snapshot y permite descartar respuestas de una pista ya sustituida.
+  final Map<int, String> _analysisPath = <int, String>{};
+
   String? _message;
   String? _mixerNotice;
 
@@ -54,6 +63,7 @@ class _DeckPageState extends State<DeckPage> {
   void initState() {
     super.initState();
     _state = widget.bridge.state;
+    _syncAnalysis(_decksOf(_state));
     _stateSub = widget.bridge.states.listen((state) {
       if (!mounted) return;
       setState(() {
@@ -62,6 +72,7 @@ class _DeckPageState extends State<DeckPage> {
           _localBpm.remove(_deckId(deck));
         }
       });
+      _syncAnalysis(_decksOf(state));
     });
     _connectionSub = widget.bridge.connectionChanges.listen((_) {
       if (mounted) setState(() {});
@@ -132,6 +143,89 @@ class _DeckPageState extends State<DeckPage> {
     return 'Pista cargada';
   }
 
+  /// Ruta de la pista cargada en un deck. El snapshot puede traerla dentro de
+  /// `track` como mapa (`path`) o como cadena; algunos daemons la publican
+  /// directamente en el deck.
+  String? _trackPath(Map<String, dynamic> deck) {
+    final track = deck['track'];
+    if (track is String && track.trim().isNotEmpty) return track;
+    if (track is Map) {
+      final path = track['path'] ?? track['file'] ?? track['url'];
+      if (path != null && path.toString().trim().isNotEmpty) {
+        return path.toString();
+      }
+    }
+    final direct = deck['path']?.toString();
+    return (direct != null && direct.trim().isNotEmpty) ? direct : null;
+  }
+
+  /// Detecta cambios de pista y pide el análisis real una sola vez por ruta.
+  /// Solo muta mapas: los llamadores ya programan el `setState` del snapshot.
+  void _syncAnalysis(Iterable<Map<String, dynamic>> decks) {
+    final active = <int>{};
+    for (final deck in decks) {
+      final id = _deckId(deck);
+      final path = _trackPath(deck);
+      if (path == null) continue;
+      active.add(id);
+      if (_analysisPath[id] == path) continue;
+      _analysisPath[id] = path;
+      unawaited(_loadAnalysis(id, path));
+    }
+    for (final id in _analysisPath.keys.toList(growable: false)) {
+      if (active.contains(id)) continue;
+      _analysisPath.remove(id);
+      _waveformPeaks.remove(id);
+    }
+  }
+
+  /// Pide `get_analysis {path}` al bridge. Una respuesta sin waveform usable,
+  /// un daemon que no conoce el método o un error de transporte degradan al
+  /// waveform sintético sin lanzar excepciones ni escribir avisos en la mesa.
+  Future<void> _loadAnalysis(int id, String path) async {
+    try {
+      final response = await widget.bridge.send(
+        'get_analysis',
+        <String, dynamic>{'path': path},
+      );
+      final result = response['result'];
+      // El contrato publica el waveform dentro de `result`; se tolera también
+      // que un daemon más simple lo deje en la raíz de la respuesta.
+      final raw = result is Map
+          ? (result['waveform'] ?? response['waveform'])
+          : response['waveform'];
+      final peaks = _parsePeaks(raw);
+      if (!mounted || _analysisPath[id] != path) return;
+      setState(() {
+        if (peaks == null) {
+          _waveformPeaks.remove(id);
+        } else {
+          _waveformPeaks[id] = peaks;
+        }
+      });
+    } catch (_) {
+      if (!mounted || _analysisPath[id] != path) return;
+      setState(() => _waveformPeaks.remove(id));
+    }
+  }
+
+  /// Acepta solo listas de al menos 8 valores numéricos finitos. `null`, una
+  /// lista corta o valores no numéricos caen al fallback sintético.
+  static List<double>? _parsePeaks(Object? value) {
+    if (value is! List) return null;
+    final peaks = <double>[];
+    for (final item in value) {
+      final number = switch (item) {
+        num number => number.toDouble(),
+        String text => double.tryParse(text),
+        _ => null,
+      };
+      if (number == null || !number.isFinite) return null;
+      peaks.add(number.clamp(0.0, 1.0).toDouble());
+    }
+    return peaks.length >= 8 ? peaks : null;
+  }
+
   Future<void> _send(String method, [Map<String, dynamic>? params]) async {
     try {
       await widget.bridge.send(method, params ?? const <String, dynamic>{});
@@ -187,6 +281,7 @@ class _DeckPageState extends State<DeckPage> {
       playing: deck['playing'] == true,
       waveformHeight: compact ? 40 : waveformHeight,
       compact: compact,
+      peaks: _waveformPeaks[id],
       onPlay: () => unawaited(
         _send(deck['playing'] == true ? 'pause' : 'play', <String, dynamic>{
           'deck': id,

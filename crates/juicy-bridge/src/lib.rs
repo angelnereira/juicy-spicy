@@ -728,15 +728,20 @@ fn dispatch(
                     "energy": analysis.energy,
                     "key": analysis.key,
                     "analysis": juicy_library::ANALYSIS_OK,
+                    "waveform": analysis.waveform,
+                    "waveform_source": "analysis",
                 })
             } else if AudioClip::is_supported(file) {
                 // Igual que `library_scan`: etiquetas sí, BPM sin decodificador.
+                // Sin decodificación no hay forma de onda: se informa null.
                 json!({
                     "path": path,
                     "estimated_bpm": Value::Null,
                     "energy": 0.0,
                     "key": juicy_library::read_extra_metadata(file).key,
                     "analysis": juicy_library::ANALYSIS_METADATA_ONLY,
+                    "waveform": Value::Null,
+                    "waveform_source": "metadata",
                 })
             } else {
                 return Err(format!("formato no soportado: {path}"));
@@ -1625,6 +1630,52 @@ mod tests {
         );
         assert_eq!(missing["ok"], false);
         assert!(missing["error"].as_str().unwrap().contains("no encontrado"));
+    }
+
+    /// Contrato F2/F3: waveform de 64 picos para WAV, null para formatos que
+    /// solo aportan metadatos (sin decodificar).
+    #[test]
+    fn get_analysis_exposes_waveform_for_wav_and_null_for_metadata_only() {
+        let state = AppState::new();
+        let response = call_value(&state, "get_analysis", json!({ "path": demo_path() }));
+        assert_eq!(response["ok"], true, "{}", response["error"]);
+        assert_eq!(response["result"]["analysis"], "ok");
+
+        let waveform = response["result"]["waveform"]
+            .as_array()
+            .expect("get_analysis debe devolver un array waveform para WAV");
+        assert_eq!(waveform.len(), 64);
+        assert!(
+            waveform.iter().all(|value| value
+                .as_f64()
+                .is_some_and(|value| (0.0..=1.0).contains(&value))),
+            "waveform fuera de rango: {waveform:?}"
+        );
+        assert!(waveform
+            .iter()
+            .any(|value| value.as_f64().is_some_and(|value| value > 0.0)));
+        assert_eq!(response["result"]["waveform_source"], "analysis");
+        // El caso A1 de M5 exige que el campo histórico `key` siga presente.
+        assert!(response["result"].get("key").is_some());
+
+        // MP3 soportado pero sin decodificar: solo metadatos, waveform null.
+        let dir = std::env::temp_dir().join(format!(
+            "juicy-bridge-waveform-{}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let fake_mp3 = dir.join("sin-decodificar.mp3");
+        fs::write(&fake_mp3, b"contenido de prueba sin decodificar").unwrap();
+        let response = call_value(
+            &state,
+            "get_analysis",
+            json!({ "path": fake_mp3.to_string_lossy() }),
+        );
+        fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(response["ok"], true, "{}", response["error"]);
+        assert_eq!(response["result"]["analysis"], "metadata_only");
+        assert!(response["result"]["waveform"].is_null());
+        assert_eq!(response["result"]["waveform_source"], "metadata");
     }
 
     /// El VU del backend llega al snapshot que devuelve `status`. En un equipo

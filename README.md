@@ -35,10 +35,11 @@ análisis de energía/BPM para WAV, y pestañas de Ajustes / Biblioteca /
 Proyectos en la UI. Base MIDI para DDJ-SB2 en `juicy-midi` (mapping completo
 pendiente de verificación física).
 
-Límite actual: **los MP3 se importan y cargan en los decks, pero el motor de
-audio solo decodifica WAV**; la reproducción de MP3 requiere añadir un decoder
-(siguiente corte). El BPM estimado aparece solo para WAV; para MP3 queda `null`
-con `analysis: metadata_only`.
+Estado del decodificador: MP3/WAV/FLAC/OGG/M4A/AIFF se decodifican con
+**symphonia** y Opus con demux propio. El análisis de BPM/energía, key por croma
+y los 64 picos del waveform son reales para WAV; para los demás formatos el
+análisis es `metadata_only` (clave del tag `InitialKey`, si existe) y no se
+decodifica solo para analizar.
 
 ## Estado: M1 funcional
 
@@ -121,10 +122,12 @@ El token se guarda fuera del repo con permisos 0600. Ver
 
 ## Verificación
 
-- `cargo test --workspace --offline`: 43 pruebas, 0 fallos.
-- `flutter analyze`: sin issues. `flutter test`: 6/6.
-- `python3 scripts/e2e_m1.py --port 8787`: **10/10 PASS**, incluye cruce
-  bloqueante `bpm_MCP == bpm_daemon == 132.0`. Ver `docs/M1-verificacion.md`.
+- `cargo test --workspace --offline`: **156 pruebas, 0 fallos** (2026-11-30).
+- `flutter analyze`: sin issues. `flutter test`: **44/44**.
+- `cd services/juicy-gateway && go test ./... && go vet ./...`: limpio.
+- E2E M1–M5: **46/46 PASS** (10+6+9+11+10); `python3 scripts/ui_probe.py`: **5/5** con AT-SPI real.
+  Evidencia sellada en `~/.local/share/juicy-spicy/evidence/20261130-65eedb4/`.
+  Ver `docs/ROADMAP-MIXXX-A-RUST.md` y los `docs/*-verificacion.md`.
 
 ## Seguridad
 

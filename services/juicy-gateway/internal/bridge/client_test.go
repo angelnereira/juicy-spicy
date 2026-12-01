@@ -115,3 +115,50 @@ func TestListenPushes(t *testing.T) {
 		t.Fatal("no se recibió el push state_changed")
 	}
 }
+
+func TestAnalysisKeyProjectsFiveFieldsWithoutValidation(t *testing.T) {
+	daemon := testutil.Start()
+	defer daemon.Close()
+	client := New(daemon.Host(), daemon.Port())
+
+	// Valores deliberadamente atípicos: el gateway es un proxy transparente,
+	// no valida la longitud ni el rango de waveform.
+	daemon.SetResponse("get_analysis", map[string]any{
+		"path": "/music/a.wav", "key": "Am", "estimated_bpm": 128.5,
+		"energy": 0.75, "waveform": []any{-1, 2.5}, "waveform_source": "analysis",
+		"extra": "no se expone",
+	})
+	raw, err := client.AnalysisKey(context.Background(), "/music/a.wav")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var projection map[string]any
+	if err := json.Unmarshal(raw, &projection); err != nil {
+		t.Fatal(err)
+	}
+	if len(projection) != 5 || projection["key"] != "Am" ||
+		projection["estimated_bpm"] != 128.5 || projection["energy"] != 0.75 ||
+		projection["waveform_source"] != "analysis" {
+		t.Fatalf("proyección inesperada: %s", raw)
+	}
+	waveform, ok := projection["waveform"].([]any)
+	if !ok || len(waveform) != 2 || waveform[0] != float64(-1) || waveform[1] != float64(2.5) {
+		t.Fatalf("waveform no reenviado tal cual: %s", raw)
+	}
+
+	// Campos ausentes se normalizan a null, manteniendo la forma estable.
+	daemon.SetResponse("get_analysis", map[string]any{"key": "C"})
+	raw, err = client.AnalysisKey(context.Background(), "/music/b.mp3")
+	if err != nil {
+		t.Fatal(err)
+	}
+	projection = nil
+	if err := json.Unmarshal(raw, &projection); err != nil {
+		t.Fatal(err)
+	}
+	if len(projection) != 5 || projection["estimated_bpm"] != nil ||
+		projection["energy"] != nil || projection["waveform"] != nil ||
+		projection["waveform_source"] != nil {
+		t.Fatalf("proyección con campos ausentes inesperada: %s", raw)
+	}
+}

@@ -1,16 +1,28 @@
 # M4 — Verificación (criterios ejecutables)
 
-- **Estado**: **pendiente de ejecución**. Este documento, `docs/DATA-MODEL.md` y
-  `scripts/e2e_m4.py` fueron escritos por QA; **QA no ejecutó el E2E contra el
-  daemon** (solo `py_compile` y `--help`). La ejecución la hará el coordinador
-  tras integrar M4 y debe registrar aquí el resultado real (fecha, commit,
-  salida y exit code).
+> **Sello vigente (2026-11-30):** `EV-65eedb4-20261130`, commit `65eedb4`, HEAD limpio,
+> en `~/.local/share/juicy-spicy/evidence/20261130-65eedb4/` (`manifest.json`, logs y
+> `sha256sums.txt`). Las cifras 153 Rust / 40 Flutter citadas más abajo corresponden al sello
+> anterior `EV-ccf4ff4-20261129`; en el vigente son **156 Rust / 44 Flutter**, E2E 46/46 y
+> `ui_probe` 5/5. `/tmp/opencode/juicy-verify/` fue limpiado por el entorno: la evidencia ahora
+> se guarda en ruta persistente.
+
+- **Estado**: **EJECUTADO — 11/11 casos PASS, exit 0** (2026-11-30, commit
+  `ccf4ff4`, árbol limpio). Sello de evidencia `EV-ccf4ff4-20261129` en
+  `/tmp/opencode/juicy-verify/ccf4ff4-20261129/manifest.json` (logs `LF-1..LF-5`,
+  `MA-1..MA-5`, `UI-2`, `LG-1`). **K-10 (forma ≠ semántica)**: el E2E verifica
+  forma, contrato TCP y persistencia observable; **no** prueba la semántica de
+  `year`/`release_date`/`date_added` (M4-R4), las tools MCP `juicy.db.*` por
+  JSON-RPC (M4-R2) ni la persistencia tras reiniciar el proceso (M4-R3), que
+  siguen pendientes más abajo.
 - **Predecesor**: M3 (`scripts/e2e_m3.py`: hotcues, loops, FX, grabación y
-  `get_analysis`; gateway Go). M1 y M2 quedaron registrados en
-  `docs/M1-verificacion.md` y `docs/M2-verificacion.md`.
+  `get_analysis`; gateway Go), ejecutado 9/9 en el mismo sello. M1 (10/10) y M2
+  (6/6) quedaron registrados en `docs/M1-verificacion.md` y
+  `docs/M2-verificacion.md`.
 - **Fuente de la verdad**: el JSON recibido por caso, impreso por
-  `scripts/e2e_m4.py` como evidencia. Sin JSON no hay PASS. Ninguna afirmación
-  sin evidencia (K-10).
+  `scripts/e2e_m4.py` como evidencia, y el sello `EV-ccf4ff4-20261129`
+  (`/tmp/opencode/juicy-verify/ccf4ff4-20261129/manifest.json`). Sin JSON no hay
+  PASS. Ninguna afirmación sin evidencia (K-10).
 - **Alcance de QA**: solo `scripts/e2e_m4.py`, `docs/DATA-MODEL.md` y este
   documento. No se modificó Rust/Dart/Go, `Cargo.toml`, `pubspec.yaml`,
   `README` ni otros scripts/docs.
@@ -37,9 +49,10 @@ no instala dependencias. El puerto por defecto es **8792** (distinto de 8787/878
 para poder correr los E2E sin colisión; se cambia con `--port`. Opciones
 adicionales: `--daemon-timeout`, `--demo-path`.
 
-> Verificación ya realizada por QA (sin daemon): `python3 -m py_compile
+> Verificación estática previa de QA (sin daemon): `python3 -m py_compile
 > scripts/e2e_m4.py` → OK; `python3 scripts/e2e_m4.py --help` → exit 0. El E2E
-> completo **no** se ejecutó; queda pendiente para el coordinador.
+> completo fue ejecutado después por el coordinador: **11/11 PASS, exit 0**
+> (registro abajo, sello `EV-ccf4ff4-20261129`).
 
 ## Transporte y contrato asumido
 
@@ -105,28 +118,28 @@ MCP además del puente.
 Exit code del script: 0 solo si los once casos pasan; 1 si hay cualquier FAIL o
 un fallo de arranque (`SETUP/ARRANQUE`). D1 es bloqueante para la persistencia.
 
-## Registro de ejecución (completar el agente que ejecute)
+## Registro de ejecución (coordinador; sello `EV-ccf4ff4-20261129`)
 
 | Campo | Valor |
 |---|---|
-| Estado | **Pendiente — QA no ejecutó el E2E contra el daemon** |
-| Fecha / hora | *(por completar)* |
-| Commit ejecutado | *(por completar)* |
+| Estado | **EJECUTADO — 11/11 casos PASS** (P0, I1, Q1, P1, P2, U1, F1, S1, T1, T2, D1) |
+| Fecha / hora | **2026-11-30** (sello `EV-ccf4ff4-20261129`, manifest `/tmp/opencode/juicy-verify/ccf4ff4-20261129/manifest.json`) |
+| Commit ejecutado | `ccf4ff4` (`ccf4ff4cb7efe820ad2511b448b53a8db97a27e1`), HEAD limpio. `53eefa6` es posterior y solo añade el job de Go al CI. |
 | Comando exacto | `python3 scripts/e2e_m4.py --port 8792` |
-| Resumen del script | *(por completar, p. ej. 11/11 casos PASS)* |
-| Exit code | *(por completar)* |
+| Resumen del script | **11/11 PASS** (`RESUMEN: 11/11 casos PASS`) |
+| Exit code | **0** |
 | `JUICY_DB_PATH` usado | `<tmp>/juicy.db` (temporal, borrado al final) |
 | `JUICY_CONFIG_DIR` usado | `<tmp>/config` (temporal, borrado al final) |
-| I1 — `track_id` de `demo.wav` | *(por completar)* |
-| P1 — `playlist_id` creada | *(por completar)* |
-| D1 — tablas / FK observadas | *(por completar; o indicar fallback archivo+db_stats)* |
-| Evidencia adjunta | *(salida del script por caso; sin JSON no hay PASS)* |
+| I1 — `track_id` de `demo.wav` | Caso PASS con `demo.wav` observable; el id numérico concreto no consta en el sello consultado (K-10: no se inventa). |
+| P1 — `playlist_id` creada | Caso PASS con id de playlist presente; el valor concreto no consta en el sello consultado (K-10: no se inventa). |
+| D1 — tablas / FK observadas | Caso PASS con BD persistida; el detalle de tablas/FK no consta en el sello consultado (K-10: no se inventa). |
+| Evidencia adjunta | `manifest.json` y logs `LF-1..LF-5`, `MA-1..MA-5`, `UI-2`, `LG-1` en `/tmp/opencode/juicy-verify/ccf4ff4-20261129/` (`source_id` `EV-ccf4ff4-20261129`); salida JSON por caso, sin JSON no hay PASS. |
 
-### Registro pendiente (trabajo no cubierto por este E2E)
+### Registro de pendientes (trabajo no cubierto por este E2E; M4-R1 ya cerrado)
 
 | ID | Pendiente | Responsable sugerido | Por qué no está en el script |
 |---|---|---|---|
-| M4-R1 | Ejecutar el E2E real y pegar la salida en el registro | Coordinador | QA solo validó sintaxis y CLI; no arrancó el daemon |
+| M4-R1 | **CERRADO** — E2E real ejecutado por el coordinador (11/11 PASS, exit 0, 2026-11-30, `EV-ccf4ff4-20261129`); salida registrada arriba | Coordinador (ejecutado) | Ya no aplica: QA validó sintaxis/CLI y el coordinador ejecutó el daemon |
 | M4-R2 | Verificar las tools MCP `juicy.db.*` en `tools/list` y `tools/call` (JSON-RPC 2.0), además del bridge TCP | Coordinador / agente MCP | El E2E habla directamente con `juicy-bridge` por TCP, igual que M1–M3 |
 | M4-R3 | Comprobar el reinicio del daemon con el mismo `JUICY_DB_PATH` (persistencia tras proceso, no solo archivo en caliente) | Coordinador | D1 verifica el archivo mientras el daemon sigue vivo; el patrón parar/reiniciar ya existe en `e2e_m2.py` caso S3 |
 | M4-R4 | Confirmar que `year`, `release_date` y `date_added` se escriben con la semántica de `docs/DATA-MODEL.md` §2 | Agente Rust + QA | `db_track_update` del E2E cubre `key`/`bpm`, no los tres campos temporales |

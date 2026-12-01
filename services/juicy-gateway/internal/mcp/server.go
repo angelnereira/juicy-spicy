@@ -167,7 +167,7 @@ func Tools() []Tool {
 		{
 			// Proyecta get_analysis; ver forward().
 			Name: "juicy.analysis.key", method: "get_analysis",
-			Description: "Devuelve solo {key, estimated_bpm, energy} del análisis de una pista",
+			Description: "Devuelve solo {key, estimated_bpm, energy, waveform, waveform_source} del análisis de una pista",
 			InputSchema: object(map[string]any{"path": path}, "path"),
 		},
 		{

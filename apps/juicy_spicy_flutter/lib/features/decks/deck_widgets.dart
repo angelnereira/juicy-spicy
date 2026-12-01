@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:math' as math;
 
+import 'package:flutter/foundation.dart' show listEquals;
 import 'package:flutter/material.dart';
 
 import '../../services/bridge.dart';
@@ -161,6 +162,7 @@ class Waveform extends StatelessWidget {
     required this.label,
     required this.progress,
     this.height = 80,
+    this.peaks,
   });
 
   final int id;
@@ -169,6 +171,10 @@ class Waveform extends StatelessWidget {
 
   /// Altura de la franja. Las vistas WAVEFORMS usan una franja más amplia.
   final double height;
+
+  /// Picos del análisis real (`get_analysis`), normalizados en 0..1. Con menos
+  /// de 8 valores se conserva el fallback sintético derivado de [label]/[id].
+  final List<double>? peaks;
 
   @override
   Widget build(BuildContext context) {
@@ -185,6 +191,7 @@ class Waveform extends StatelessWidget {
             colors: colors,
             seed: seed,
             progress: progress.clamp(0.0, 1.0),
+            peaks: peaks,
           ),
           child: SizedBox(width: double.infinity, height: height),
         ),
@@ -198,16 +205,40 @@ class _WaveformPainter extends CustomPainter {
     required this.colors,
     required this.seed,
     required this.progress,
+    this.peaks,
   });
 
   final ColorScheme colors;
   final int seed;
   final double progress;
+  final List<double>? peaks;
 
+  /// Fallback determinista: sin análisis usable se dibuja igual que siempre.
   static double _amplitude(int index, int seed) {
     final value = math.sin((index + seed) * 12.9898) * 43758.5453;
     return 0.18 + (value - value.floor()) * 0.82;
   }
+
+  /// Muestrea los picos reales en el número de barras que quepan en la franja,
+  /// interpolando para que 64 picos no se pierdan en pantallas estrechas.
+  double _peakAt(int index, int count) {
+    final values = peaks!;
+    if (values.length == 1 || count <= 1) {
+      return values.first.clamp(0.0, 1.0).toDouble();
+    }
+    final position = index * (values.length - 1) / (count - 1);
+    final lower = position.floor().clamp(0, values.length - 1);
+    final upper = (lower + 1).clamp(0, values.length - 1);
+    final fraction = position - lower;
+    final from = values[lower].clamp(0.0, 1.0).toDouble();
+    final to = values[upper].clamp(0.0, 1.0).toDouble();
+    return from + (to - from) * fraction;
+  }
+
+  double _amplitudeAt(int index, int count) =>
+      peaks != null && peaks!.length >= 8
+          ? _peakAt(index, count)
+          : _amplitude(index, seed);
 
   @override
   void paint(Canvas canvas, Size size) {
@@ -223,7 +254,7 @@ class _WaveformPainter extends CustomPainter {
     final pending = Paint()..color = colors.primaryContainer;
 
     for (var index = 0; index < count; index++) {
-      final height = _amplitude(index, seed) * size.height;
+      final height = _amplitudeAt(index, count) * size.height;
       final rect = Rect.fromLTWH(
         index * step,
         (size.height - height) / 2,
@@ -247,7 +278,8 @@ class _WaveformPainter extends CustomPainter {
   bool shouldRepaint(covariant _WaveformPainter oldDelegate) =>
       oldDelegate.colors != colors ||
       oldDelegate.seed != seed ||
-      oldDelegate.progress != progress;
+      oldDelegate.progress != progress ||
+      !listEquals(oldDelegate.peaks, peaks);
 }
 
 /// Jog wheel circular. Un toque reproduce/pausa el deck, igual que en Mixxx.
@@ -442,6 +474,7 @@ class DeckPanel extends StatelessWidget {
     this.onRatePercent,
     this.waveformHeight = 80,
     this.compact = false,
+    this.peaks,
   });
 
   final int id;
@@ -463,6 +496,10 @@ class DeckPanel extends StatelessWidget {
 
   /// Versión condensada para la mesa de PC (todo cabe sin scroll externo).
   final bool compact;
+
+  /// Picos reales del análisis de la pista; `null` conserva el fallback
+  /// sintético de la forma de onda.
+  final List<double>? peaks;
 
   /// 128 BPM es el centro de la escala de rate (-8 / +8 %).
   static const double referenceBpm = 128.0;
@@ -607,6 +644,7 @@ class DeckPanel extends StatelessWidget {
               label: trackLabel,
               progress: playing ? 0.42 : 0.0,
               height: waveformHeight,
+              peaks: peaks,
             ),
             Row(
               crossAxisAlignment: CrossAxisAlignment.center,
@@ -850,6 +888,7 @@ class DeckPanel extends StatelessWidget {
               label: trackLabel,
               progress: playing ? 0.42 : 0.0,
               height: waveformHeight,
+              peaks: peaks,
             ),
             const SizedBox(height: 12),
             Row(

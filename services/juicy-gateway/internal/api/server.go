@@ -10,7 +10,7 @@
 //	POST /db/import       {"path":"..."} importa una carpeta a la BD
 //	GET  /db/stats        estadísticas de la BD
 //	GET  /stems           estado de stems (?deck=1|2)
-//	GET  /analysis        {key,estimated_bpm,energy} (?path=...)
+//	GET  /analysis        {key,estimated_bpm,energy,waveform,waveform_source} (?path=...)
 //	GET  /vu              VU del deck (?deck=1|2)
 //	GET  /ws              proxy de state_changed, db_changed y vu_changed
 //
@@ -314,7 +314,8 @@ func (s *Server) stems(w http.ResponseWriter, r *http.Request) {
 const maxPathLen = 4096
 
 // analysis reenvía GET /analysis?path=... como get_analysis y devuelve solo
-// {key, estimated_bpm, energy}, igual que la tool juicy.analysis.key.
+// {key, estimated_bpm, energy, waveform, waveform_source}, igual que la tool
+// juicy.analysis.key.
 func (s *Server) analysis(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
 		methodNotAllowed(w, "GET")
