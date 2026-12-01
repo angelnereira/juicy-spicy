@@ -1,5 +1,12 @@
 # M4 — Verificación (criterios ejecutables)
 
+> **Sello vigente (2026-11-30):** `EV-65eedb4-20261130`, commit `65eedb4`, HEAD limpio,
+> en `~/.local/share/juicy-spicy/evidence/20261130-65eedb4/` (`manifest.json`, logs y
+> `sha256sums.txt`). Las cifras 153 Rust / 40 Flutter citadas más abajo corresponden al sello
+> anterior `EV-ccf4ff4-20261129`; en el vigente son **156 Rust / 44 Flutter**, E2E 46/46 y
+> `ui_probe` 5/5. `/tmp/opencode/juicy-verify/` fue limpiado por el entorno: la evidencia ahora
+> se guarda en ruta persistente.
+
 - **Estado**: **EJECUTADO — 11/11 casos PASS, exit 0** (2026-11-30, commit
   `ccf4ff4`, árbol limpio). Sello de evidencia `EV-ccf4ff4-20261129` en
   `/tmp/opencode/juicy-verify/ccf4ff4-20261129/manifest.json` (logs `LF-1..LF-5`,

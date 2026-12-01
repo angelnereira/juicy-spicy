@@ -1,5 +1,12 @@
 # Paridad con Mixxx — matriz verificable (M3)
 
+> **Sello vigente (2026-11-30):** `EV-65eedb4-20261130`, commit `65eedb4`, HEAD limpio,
+> `~/.local/share/juicy-spicy/evidence/20261130-65eedb4/`. Las cifras citadas en las filas
+> (153 Rust / 40 Flutter) corresponden al sello anterior `EV-ccf4ff4-20261129`; en el vigente
+> son **156 Rust / 44 Flutter**, E2E 46/46 y `ui_probe` 5/5. El waveform de PAR-05 usa ahora
+> **64 picos reales** desde `get_analysis` (`waveform`/`waveform_source`), espejado en MCP/API.
+> `/tmp/opencode/juicy-verify/` fue limpiado: la evidencia ahora persiste fuera de `/tmp`.
+
 **Objetivo**: acercar `juicy-spicy` al comportamiento y al layout observados de
 Mixxx (skin **LateNight**), sin copiar su código. Este documento es una matriz
 de estado, **no** un acta de aprobación: ninguna fila se marca VERIFICADO sin un
