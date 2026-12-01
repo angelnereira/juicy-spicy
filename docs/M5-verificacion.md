@@ -1,16 +1,21 @@
 # M5 — Verificación (criterios ejecutables)
 
-- **Estado**: **pendiente de ejecución**. Este documento y `scripts/e2e_m5.py`
-  fueron escritos por QA; **QA no ejecutó el E2E contra el daemon** (solo
-  `py_compile` y `--help`). La ejecución la hará el coordinador tras integrar M5
-  y debe registrar aquí el resultado real (fecha, commit, salida y exit code).
+- **Estado**: **EJECUTADO — 10/10 casos PASS, exit 0** (2026-11-30, commit
+  `ccf4ff4`, árbol limpio). Sello de evidencia `EV-ccf4ff4-20261129` en
+  `/tmp/opencode/juicy-verify/ccf4ff4-20261129/manifest.json` (logs `LF-1..LF-5`,
+  `MA-1..MA-5`, `UI-2`, `LG-1`). **K-10 (forma ≠ semántica)**: VU ~0.062 **en
+  reposo**, `key='A'` expuesto por el análisis, cinco extensiones validadas sobre
+  archivos temporales (vacíos salvo `.wav`) y stems semánticos serializados
+  prueban **forma y contrato**, no dinámica de señal (M5-R2), algoritmo de key
+  frente a valor fijo (M5-R3) ni decodificación real de Opus (M5-R6).
 - **Predecesor**: M4 (`scripts/e2e_m4.py`: BD relacional, stems y tools MCP
-  bidireccionales). M1–M3 quedaron registrados en `docs/M1-verificacion.md`,
-  `docs/M2-verificacion.md` y (como criterios) en `docs/M2-ROADMAP.md`; M4 en
-  `docs/M4-verificacion.md`.
+  bidireccionales), ejecutado 11/11 en el mismo sello. M1–M3 quedaron registrados
+  en `docs/M1-verificacion.md`, `docs/M2-verificacion.md` y (como criterios) en
+  `docs/M2-ROADMAP.md`; M4 en `docs/M4-verificacion.md`.
 - **Fuente de la verdad**: el JSON recibido por caso, impreso por
-  `scripts/e2e_m5.py` como evidencia. Sin JSON no hay PASS. Ninguna afirmación
-  sin evidencia (K-10).
+  `scripts/e2e_m5.py` como evidencia, y el sello `EV-ccf4ff4-20261129`
+  (`/tmp/opencode/juicy-verify/ccf4ff4-20261129/manifest.json`). Sin JSON no hay
+  PASS. Ninguna afirmación sin evidencia (K-10).
 - **Alcance de QA**: solo `scripts/e2e_m5.py`, este documento y actualizaciones
   de estado/evidencia en `docs/PARIDAD-MIXXX.md`. No se modificó Rust/Dart/Go,
   `Cargo.toml`, `pubspec.yaml`, `README` ni otros scripts/docs.
@@ -37,10 +42,11 @@ defecto es **8794** (distinto de 8787/8788/8790/8792) para evitar colisiones;
 se cambia con `--port`. Opcionales: `--daemon-timeout`, `--demo-path`,
 `--mix-path`.
 
-> Verificación ya realizada por QA (sin daemon): `python3 -m py_compile
+> Verificación estática previa de QA (sin daemon): `python3 -m py_compile
 > scripts/e2e_m5.py` → OK, exit 0; `python3 scripts/e2e_m5.py --help` → exit 0,
-> `--port` con default 8794. El E2E completo **no** se ejecutó; queda pendiente
-> para el coordinador.
+> `--port` con default 8794. El E2E completo fue ejecutado después por el
+> coordinador: **10/10 PASS, exit 0** (registro abajo, sello
+> `EV-ccf4ff4-20261129`).
 
 ## Transporte y contrato asumido
 
@@ -115,37 +121,37 @@ matriz (*demucs*, *MIDI DDJ-SB2*) **no** son cubiertos por este E2E y permanecen
 Exit code del script: 0 solo si los diez casos pasan; 1 si hay cualquier FAIL
 o un fallo de arranque (`SETUP/ARRANQUE`).
 
-## Registro de ejecución (completar el agente que ejecute)
+## Registro de ejecución (coordinador; sello `EV-ccf4ff4-20261129`)
 
 | Campo | Valor |
 |---|---|
-| Estado | **Pendiente — QA no ejecutó el E2E contra el daemon** |
-| Fecha / hora | *(por completar)* |
-| Commit ejecutado | *(por completar)* |
+| Estado | **EJECUTADO — 10/10 casos PASS** (S0, V1, A1, M1, D1, Q1, K1, F1, S2, B1) |
+| Fecha / hora | **2026-11-30** (sello `EV-ccf4ff4-20261129`, manifest `/tmp/opencode/juicy-verify/ccf4ff4-20261129/manifest.json`) |
+| Commit ejecutado | `ccf4ff4` (`ccf4ff4cb7efe820ad2511b448b53a8db97a27e1`), HEAD limpio. `53eefa6` es posterior y solo añade el job de Go al CI. |
 | Comando exacto | `python3 scripts/e2e_m5.py --port 8794` |
-| Resumen del script | *(por completar, p. ej. 10/10 casos PASS)* |
-| Exit code | *(por completar)* |
+| Resumen del script | **10/10 PASS** (`RESUMEN: 10/10 casos PASS`) |
+| Exit code | **0** |
 | `JUICY_DB_PATH` usado | `<tmp>/juicy.db` (temporal, borrado al final) |
 | `JUICY_CONFIG_DIR` usado | `<tmp>/config` (temporal, borrado al final) |
-| V1 — niveles VU observados | *(por completar, p. ej. deck1=0.0, deck2=0.0)* |
-| A1 — `key` devuelto | *(por completar; cadena o `null`)* |
-| M1 — `playlist_id` / delta tracks | *(por completar)* |
-| D1 — playlists antes/después | *(por completar)* |
-| F1 — extensiones aceptadas / rechazadas | *(por completar; p. ej. 5 aceptadas, `.txt` rechazado)* |
-| S2 — nombres de stems | *(por completar; p. ej. voice, bass, instruments, percussion)* |
-| B1 — coincidencias por letra/carpeta | *(por completar; p. ej. pista A en ambas, pista B ausente)* |
-| Evidencia adjunta | *(salida del script por caso; sin JSON no hay PASS)* |
+| V1 — niveles VU observados | **~0.062 en reposo** (valor numérico no nulo y `>= 0` por deck; V1 y K1 PASS). Dinámica de señal no probada → M5-R2. |
+| A1 — `key` devuelto | **`"A"`** (cadena presente en `get_analysis` sobre `demo.wav`). No se prueba que sea detectado frente a fijo → M5-R3. |
+| M1 — `playlist_id` / delta tracks | Caso PASS: playlist creada con id, **delta tracks = 0**; el id concreto no consta en el sello consultado (K-10: no se inventa). |
+| D1 — playlists antes/después | Caso PASS: playlists ≥ base + 1; los conteos concretos no constan en el sello consultado (K-10: no se inventan). |
+| F1 — extensiones aceptadas / rechazadas | **5 aceptadas** (`.mp3`, `.m4a`, `.ogg`, `.opus`, `.wav`), `.txt` rechazado, `library_scan` lista las cinco. Archivos no-WAV vacíos: no se decodifica → M5-R6. |
+| S2 — nombres de stems | **`voice`, `bass`, `instruments`, `percussion`** (semánticos, serializados por el bridge), `voice` con `gain≈0.8`/`on=true`. |
+| B1 — coincidencias por letra/carpeta | Pista A devuelta por la palabra de letra `milagroazul` y por `folder_path`; pista B de control ausente. |
+| Evidencia adjunta | `manifest.json` y logs `LF-1..LF-5`, `MA-1..MA-5`, `UI-2`, `LG-1` en `/tmp/opencode/juicy-verify/ccf4ff4-20261129/` (`source_id` `EV-ccf4ff4-20261129`); salida JSON por caso, sin JSON no hay PASS. |
 
-### Registro pendiente (trabajo no cubierto por este E2E)
+### Registro de pendientes (trabajo no cubierto por este E2E; M5-R1 ya cerrado)
 
 | ID | Pendiente | Responsable sugerido | Por qué no está en el script |
 |---|---|---|---|
-| M5-R1 | Ejecutar el E2E real y pegar la salida en el registro | Coordinador | QA solo validó sintaxis y CLI; no arrancó el daemon |
-| M5-R2 | Verificar el valor VU con audio realmente reproduciéndose (no solo `>= 0` en reposo) | Agente Rust + QA | El caso V1 comprueba forma y rango, no la dinámica de la señal |
-| M5-R3 | Confirmar que `key` es una tonalidad calculada/detectada y no un valor fijo | Agente Rust + QA | A1 comprueba tipo y presencia, no el algoritmo de detección |
-| M5-R4 | Verificar la UI de knobs de EQ/filter con `flutter test` (evidencia citada en la matriz de paridad, no ejecutada por QA) | Agente Dart + Coordinador | El E2E habla con el bridge por TCP; no exercises widgets |
+| M5-R1 | **CERRADO** — E2E real ejecutado por el coordinador (10/10 PASS, exit 0, 2026-11-30, `EV-ccf4ff4-20261129`); salida registrada arriba | Coordinador (ejecutado) | Ya no aplica: QA validó sintaxis/CLI y el coordinador ejecutó el daemon |
+| M5-R2 | **PENDIENTE** — verificar el valor VU con audio realmente reproduciéndose (no solo `>= 0` en reposo; observado ~0.062 en reposo) | Agente Rust + QA | El caso V1 comprueba forma y rango, no la dinámica de la señal |
+| M5-R3 | **PENDIENTE** — confirmar que `key` es una tonalidad calculada/detectada y no un valor fijo (A1 observó `"A"`) | Agente Rust + QA | A1 comprueba tipo y presencia, no el algoritmo de detección |
+| M5-R4 | **CERRADO** — `flutter test` **40/40 ejecutado** en el sello `EV-ccf4ff4-20261129`; los widget tests de knobs EQ/gain/filter están incluidos [PAR-23] | Agente Dart + Coordinador (ejecutado) | Ya no aplica: la UI se probó con Flutter además del E2E TCP |
 | M5-R5 | Resolver los ítems BLOQUEADOS: separación de fuentes (demucs) y mapping físico DDJ-SB2 | Coordinador | Dependen de una dependencia externa y de un control MIDI físico, respectivamente |
-| M5-R6 | Decodificar audio real en `.opus` (y confirmar `intensity` reflejado en el estado del stem) | Agente Rust + QA | F1 usa archivos vacíos: valida soporte de extensión, no decodificación; S2 registra `intensity` como evidencia informativa |
+| M5-R6 | **PENDIENTE** — decodificar audio real en `.opus` (y confirmar `intensity` reflejado en el estado del stem) | Agente Rust + QA | F1 usa archivos vacíos: valida soporte de extensión, no decodificación; S2 registra `intensity` como evidencia informativa |
 
 ## Seguridad
 

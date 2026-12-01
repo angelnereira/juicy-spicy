@@ -29,6 +29,9 @@ pub const SUPPORTED_EXTENSIONS: [&str; 7] = [
 /// Tamaño de la ventana de análisis de energía, en muestras.
 pub const ENERGY_WINDOW: usize = 1024;
 
+/// Número de bins de la forma de onda devuelta por el análisis de WAV.
+pub const WAVEFORM_BINS: usize = 64;
+
 /// BPM mínimo/máximo aceptado por el estimador.
 pub const MIN_BPM: f64 = 60.0;
 pub const MAX_BPM: f64 = 200.0;
@@ -111,6 +114,10 @@ pub struct AudioAnalysis {
     /// Clave musical estimada por croma (`"C"`, `"Am"`, ...), si hay señal.
     #[serde(default)]
     pub key: Option<String>,
+    /// Forma de onda de `WAVEFORM_BINS` picos normalizados en `[0, 1]`.
+    /// `None` para archivos que no se decodifican (solo metadatos).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub waveform: Option<Vec<f32>>,
 }
 
 impl AudioAnalysis {
@@ -242,6 +249,7 @@ pub fn analyze_wav(path: &Path) -> Result<AudioAnalysis, String> {
         estimated_bpm: estimate_bpm(&mono, sample_rate),
         energy: rms(&mono),
         key: analyze_key(&clip),
+        waveform: Some(waveform_peaks(&mono)),
     })
 }
 
@@ -576,6 +584,35 @@ fn downmix(samples: &[f32], channels: usize) -> Vec<f32> {
         .collect()
 }
 
+/// Pico absoluto de cada uno de los `WAVEFORM_BINS` bins de igual tamaño,
+/// normalizado por el pico global de la señal mono.
+///
+/// Devuelve siempre exactamente `WAVEFORM_BINS` valores en `[0, 1]`; si la
+/// señal es toda cero (o no finita), todos los valores son `0.0`.
+pub fn waveform_peaks(samples: &[f32]) -> Vec<f32> {
+    let global_peak = samples
+        .iter()
+        .fold(0.0f32, |peak, sample| peak.max(sample.abs()));
+    if global_peak <= 0.0 || !global_peak.is_finite() {
+        return vec![0.0; WAVEFORM_BINS];
+    }
+
+    // Cada muestra contribuye a un único bin contiguo: con 64 o más muestras
+    // todos los bins reciben al menos una; con menos, los vacíos son 0.0.
+    let mut peaks = [0.0f32; WAVEFORM_BINS];
+    for (index, sample) in samples.iter().enumerate() {
+        let bin = index * WAVEFORM_BINS / samples.len();
+        let magnitude = sample.abs();
+        if magnitude > peaks[bin] {
+            peaks[bin] = magnitude;
+        }
+    }
+    peaks
+        .iter()
+        .map(|peak| (peak / global_peak).clamp(0.0, 1.0))
+        .collect()
+}
+
 /// Energía RMS de una señal normalizada.
 fn rms(samples: &[f32]) -> f64 {
     if samples.is_empty() {
@@ -814,6 +851,42 @@ mod tests {
 
         let short = AudioClip { sample_rate: 44_100, channels: 1, samples: vec![0.5; 16] };
         assert_eq!(analyze_key(&short), None);
+    }
+
+    /// El WAV real del repositorio debe producir una forma de onda de 64 bins
+    /// normalizados, con al menos un pico distinto de cero.
+    #[test]
+    fn waveform_from_demo_wav_has_64_normalized_peaks() {
+        let demo = PathBuf::from(format!(
+            "{}/../../assets/audio/demo.wav",
+            env!("CARGO_MANIFEST_DIR")
+        ));
+        assert!(demo.is_file(), "falta el asset {}", demo.display());
+
+        let analysis = AudioAnalysis::from_wav(&demo).unwrap();
+        let waveform = analysis.waveform.expect("el análisis de WAV debe incluir waveform");
+        assert_eq!(waveform.len(), WAVEFORM_BINS);
+        assert!(
+            waveform.iter().all(|value| (0.0..=1.0).contains(value)),
+            "valores fuera de rango: {waveform:?}"
+        );
+        assert!(waveform.iter().any(|value| *value > 0.0));
+        // El bin que contiene el pico global debe normalizarse a 1.0.
+        let max = waveform.iter().copied().fold(0.0f32, f32::max);
+        assert!((max - 1.0).abs() < 1e-6, "pico normalizado {max}");
+    }
+
+    #[test]
+    fn waveform_peaks_handles_silence_and_short_signals() {
+        assert_eq!(waveform_peaks(&[0.0; 1_000]), vec![0.0; WAVEFORM_BINS]);
+
+        // Menos muestras que bins: se devuelven exactamente 64 valores y
+        // cada muestra aporta a un único bin (sin solapes ni duplicados).
+        let short = waveform_peaks(&[0.25, -0.5, 0.125]);
+        assert_eq!(short.len(), WAVEFORM_BINS);
+        assert!(short.iter().all(|value| (0.0..=1.0).contains(value)));
+        assert_eq!(short.iter().filter(|value| **value > 0.0).count(), 3);
+        assert!(short.iter().any(|value| *value == 1.0));
     }
 
     #[test]

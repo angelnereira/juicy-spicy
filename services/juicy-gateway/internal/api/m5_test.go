@@ -16,9 +16,14 @@ func TestAnalysisAndVUEndpoints(t *testing.T) {
 	defer fixture.Close()
 	defer httpServer.Close()
 	daemon := fixture.daemon
+	waveform := make([]any, 64)
+	for i := range waveform {
+		waveform[i] = float64(i) / 63
+	}
 	daemon.SetResponse("get_analysis", map[string]any{
 		"path": "/music/a.wav", "key": "Am", "estimated_bpm": 128.5,
-		"energy": 0.75, "analysis": "ok",
+		"energy": 0.75, "waveform": waveform, "waveform_source": "analysis",
+		"analysis": "ok",
 	})
 	daemon.SetResponse("status", map[string]any{
 		"product": "juicy-spicy",
@@ -31,14 +36,37 @@ func TestAnalysisAndVUEndpoints(t *testing.T) {
 
 	status, body, raw := m4Request(t, client, http.MethodGet,
 		httpServer.URL+"/analysis?path="+url.QueryEscape("/music/a.wav"), "", nil)
-	if status != http.StatusOK || len(body) != 3 || body["key"] != "Am" ||
-		body["estimated_bpm"] != 128.5 || body["energy"] != 0.75 {
+	if status != http.StatusOK || len(body) != 5 || body["key"] != "Am" ||
+		body["estimated_bpm"] != 128.5 || body["energy"] != 0.75 ||
+		body["waveform_source"] != "analysis" {
 		t.Fatalf("/analysis inesperado: %d %s", status, raw)
+	}
+	got, ok := body["waveform"].([]any)
+	if !ok || len(got) != len(waveform) {
+		t.Fatalf("/analysis waveform inesperado: %s", raw)
+	}
+	for i := range waveform {
+		if got[i] != waveform[i] {
+			t.Fatalf("/analysis waveform[%d]=%v, esperaba %v: %s", i, got[i], waveform[i], raw)
+		}
 	}
 	calls := daemon.Calls()
 	last := calls[len(calls)-1]
 	if last.Method != "get_analysis" || !strings.Contains(string(last.Params), `"path":"/music/a.wav"`) {
 		t.Fatalf("get_analysis no recibió path: %+v", last)
+	}
+
+	// Pista no WAV: el daemon declara waveform:null y origen metadata; el
+	// gateway lo reenvía sin reinterpretarlo.
+	daemon.SetResponse("get_analysis", map[string]any{
+		"key": "C", "estimated_bpm": 120, "energy": 0.4,
+		"waveform": nil, "waveform_source": "metadata",
+	})
+	status, body, raw = m4Request(t, client, http.MethodGet,
+		httpServer.URL+"/analysis?path="+url.QueryEscape("/music/b.mp3"), "", nil)
+	if status != http.StatusOK || len(body) != 5 || body["waveform"] != nil ||
+		body["waveform_source"] != "metadata" {
+		t.Fatalf("/analysis no WAV inesperado: %d %s", status, raw)
 	}
 
 	status, body, raw = m4Request(t, client, http.MethodGet, httpServer.URL+"/vu?deck=2", "", nil)
@@ -112,10 +140,14 @@ func TestM5EndpointsOnlyLocalOrigins(t *testing.T) {
 	daemon.SetResponse("status", map[string]any{"vu": []any{0.1, 0.2}})
 
 	for _, target := range []string{"/analysis?path=/a.wav", "/vu?deck=1"} {
-		status, _, raw := m4Request(t, httpServer.Client(), http.MethodGet, httpServer.URL+target, "",
+		status, body, raw := m4Request(t, httpServer.Client(), http.MethodGet, httpServer.URL+target, "",
 			map[string]string{"Origin": "http://localhost:3000"})
 		if status != http.StatusOK {
 			t.Fatalf("origen local bloqueado en %s: %d %s", target, status, raw)
+		}
+		if target == "/analysis?path=/a.wav" &&
+			(len(body) != 5 || body["waveform"] != nil || body["waveform_source"] != nil) {
+			t.Fatalf("/analysis con campos ausentes inesperado: %s", raw)
 		}
 		req, _ := http.NewRequest(http.MethodGet, httpServer.URL+target, nil)
 		req.Header.Set("Origin", "https://evil.example")

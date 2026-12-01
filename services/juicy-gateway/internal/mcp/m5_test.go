@@ -89,9 +89,14 @@ func TestAnalysisKeyProjectsDaemonResult(t *testing.T) {
 	daemon := testutil.Start()
 	defer daemon.Close()
 	server := New(bridge.New(daemon.Host(), daemon.Port()))
+	waveform := make([]any, 64)
+	for i := range waveform {
+		waveform[i] = float64(i) / 63
+	}
 	daemon.SetResponse("get_analysis", map[string]any{
 		"path": "/music/a.wav", "key": "Am", "estimated_bpm": 128.5,
-		"energy": 0.75, "analysis": "ok", "extra": "no se expone",
+		"energy": 0.75, "waveform": waveform, "waveform_source": "analysis",
+		"analysis": "ok", "extra": "no se expone",
 	})
 
 	value, isError := m5Result(t, server,
@@ -99,8 +104,18 @@ func TestAnalysisKeyProjectsDaemonResult(t *testing.T) {
 	if isError {
 		t.Fatalf("juicy.analysis.key falló: %v", value)
 	}
-	if len(value) != 3 || value["key"] != "Am" || value["estimated_bpm"] != 128.5 || value["energy"] != 0.75 {
+	if len(value) != 5 || value["key"] != "Am" || value["estimated_bpm"] != 128.5 ||
+		value["energy"] != 0.75 || value["waveform_source"] != "analysis" {
 		t.Fatalf("proyección inesperada: %v", value)
+	}
+	got, ok := value["waveform"].([]any)
+	if !ok || len(got) != len(waveform) {
+		t.Fatalf("waveform inesperado: %v", value["waveform"])
+	}
+	for i := range waveform {
+		if got[i] != waveform[i] {
+			t.Fatalf("waveform[%d]=%v, esperaba %v", i, got[i], waveform[i])
+		}
 	}
 	calls := daemon.Calls()
 	if len(calls) != 1 || calls[0].Method != "get_analysis" ||
@@ -112,8 +127,21 @@ func TestAnalysisKeyProjectsDaemonResult(t *testing.T) {
 	daemon.SetResponse("get_analysis", map[string]any{"estimated_bpm": 132, "energy": 0.5})
 	value, isError = m5Result(t, server,
 		`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"juicy.analysis.key","arguments":{"path":"/music/b.wav"}}}`)
-	if isError || len(value) != 3 || value["key"] != nil || value["estimated_bpm"] != float64(132) {
+	if isError || len(value) != 5 || value["key"] != nil || value["estimated_bpm"] != float64(132) ||
+		value["waveform"] != nil || value["waveform_source"] != nil {
 		t.Fatalf("proyección con campos ausentes inesperada: %v (error=%v)", value, isError)
+	}
+
+	// Pista no WAV: el daemon declara waveform:null y origen metadata; el
+	// gateway lo reenvía sin reinterpretarlo.
+	daemon.SetResponse("get_analysis", map[string]any{
+		"key": "C", "estimated_bpm": 90, "energy": 0.2,
+		"waveform": nil, "waveform_source": "metadata",
+	})
+	value, isError = m5Result(t, server,
+		`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"juicy.analysis.key","arguments":{"path":"/music/c.mp3"}}}`)
+	if isError || len(value) != 5 || value["waveform"] != nil || value["waveform_source"] != "metadata" {
+		t.Fatalf("proyección no WAV inesperada: %v (error=%v)", value, isError)
 	}
 }
 

@@ -6,6 +6,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:juicy_spicy/app.dart';
 import 'package:juicy_spicy/features/decks/deck_page.dart';
+import 'package:juicy_spicy/features/decks/deck_widgets.dart';
 import 'package:juicy_spicy/features/effects/effects_page.dart';
 import 'package:juicy_spicy/features/library/local_library_page.dart';
 import 'package:juicy_spicy/features/library/ytmusic_page.dart';
@@ -140,6 +141,70 @@ void main() {
     expect(find.text('175 BPM'), findsOneWidget);
     expect(find.text('otra.wav'), findsOneWidget);
     expect(find.text('otra2.wav'), findsOneWidget);
+  });
+
+  testWidgets('Waveform con picos reales dibuja y conserva key y etiqueta', (
+    tester,
+  ) async {
+    final peaks = List<double>.generate(
+      64,
+      (index) => 0.15 + 0.85 * ((index * 7) % 64) / 63,
+    );
+    final semantics = tester.ensureSemantics();
+    await tester.pumpWidget(
+      wrap(
+        Waveform(id: 1, label: 'demo.wav', progress: 0.5, peaks: peaks),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    expect(tester.takeException(), isNull);
+    expect(find.byKey(const Key('deck-1-waveform')), findsOneWidget);
+    expect(find.bySemanticsLabel('deck-1-waveform'), findsOneWidget);
+    semantics.dispose();
+  });
+
+  testWidgets('Waveform sin picos conserva el fallback sintético', (
+    tester,
+  ) async {
+    final semantics = tester.ensureSemantics();
+    await tester.pumpWidget(
+      wrap(const Waveform(id: 2, label: 'sin-analisis.wav', progress: 0.25)),
+    );
+    await tester.pumpAndSettle();
+
+    expect(tester.takeException(), isNull);
+    expect(find.byKey(const Key('deck-2-waveform')), findsOneWidget);
+    expect(find.bySemanticsLabel('deck-2-waveform'), findsOneWidget);
+    semantics.dispose();
+  });
+
+  testWidgets('un get_analysis con waveform nulo degrada sin excepción', (
+    tester,
+  ) async {
+    final fake = _NullWaveformBridge();
+    await tester.pumpWidget(wrap(DeckPage(bridge: fake)));
+    await tester.pumpAndSettle();
+
+    expect(tester.takeException(), isNull);
+    expect(fake.callsTo('get_analysis'), hasLength(1));
+    expect(fake.callsTo('get_analysis').single.params, <String, dynamic>{
+      'path': '/tmp/demo.wav',
+    });
+    expect(find.byKey(const Key('deck-1-waveform')), findsOneWidget);
+    expect(find.byKey(const Key('deck-2-waveform')), findsOneWidget);
+  });
+
+  testWidgets('un get_analysis con picos reales dibuja sin excepción', (
+    tester,
+  ) async {
+    final fake = _WaveformBridge();
+    await tester.pumpWidget(wrap(DeckPage(bridge: fake)));
+    await tester.pumpAndSettle();
+
+    expect(tester.takeException(), isNull);
+    expect(fake.callsTo('get_analysis'), hasLength(1));
+    expect(find.byKey(const Key('deck-1-waveform')), findsOneWidget);
   });
 
   testWidgets('pulsar Play del deck 1 envía play con el deck 1', (
@@ -1146,6 +1211,57 @@ class _UnsupportedHotcueBridge extends FakeBridge {
     if (method == 'hotcue') {
       calls.add((method: method, params: params));
       throw Exception('metodo no disponible en el daemon');
+    }
+    return super.send(method, params);
+  }
+}
+
+/// Doble con `get_analysis` sin análisis: la UI debe caer al waveform
+/// sintético sin lanzar excepciones ni mostrar avisos.
+class _NullWaveformBridge extends FakeBridge {
+  _NullWaveformBridge()
+    : super(state: snapshot(track: <String, dynamic>{'path': '/tmp/demo.wav'}));
+
+  @override
+  Future<Map<String, dynamic>> send(
+    String method, [
+    Map<String, dynamic>? params,
+  ]) async {
+    if (method == 'get_analysis') {
+      calls.add((method: method, params: params));
+      return <String, dynamic>{
+        'id': 'fake',
+        'ok': true,
+        'result': <String, dynamic>{
+          'waveform': null,
+          'waveform_source': null,
+        },
+      };
+    }
+    return super.send(method, params);
+  }
+}
+
+/// Doble que publica 64 picos reales para ejercitar la ruta de éxito.
+class _WaveformBridge extends FakeBridge {
+  _WaveformBridge()
+    : super(state: snapshot(track: <String, dynamic>{'path': '/tmp/demo.wav'}));
+
+  @override
+  Future<Map<String, dynamic>> send(
+    String method, [
+    Map<String, dynamic>? params,
+  ]) async {
+    if (method == 'get_analysis') {
+      calls.add((method: method, params: params));
+      return <String, dynamic>{
+        'id': 'fake',
+        'ok': true,
+        'result': <String, dynamic>{
+          'waveform': List<double>.generate(64, (i) => 0.1 + 0.9 * i / 63),
+          'waveform_source': 'analysis',
+        },
+      };
     }
     return super.send(method, params);
   }

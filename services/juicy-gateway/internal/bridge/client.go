@@ -141,8 +141,10 @@ func (c *Client) DeckTrackPath(ctx context.Context, deck int) string {
 }
 
 // AnalysisKey reenvía get_analysis {path} y devuelve solo el subconjunto
-// público {key, estimated_bpm, energy}. Los campos que el daemon no incluya
-// se devuelven como null para que la forma de la respuesta sea estable.
+// público {key, estimated_bpm, energy, waveform, waveform_source}. Los campos
+// que el daemon no incluya se devuelven como null para que la forma de la
+// respuesta sea estable. Es un proxy transparente: no valida la longitud ni
+// los valores de waveform.
 func (c *Client) AnalysisKey(ctx context.Context, path string) (json.RawMessage, error) {
 	raw, err := c.Call(ctx, "get_analysis", map[string]any{"path": path})
 	if err != nil {
@@ -155,8 +157,8 @@ func (c *Client) AnalysisKey(ctx context.Context, path string) (json.RawMessage,
 	if decoded == nil {
 		return nil, fmt.Errorf("get_analysis devolvió un resultado inválido: null")
 	}
-	projection := make(map[string]json.RawMessage, 3)
-	for _, field := range []string{"key", "estimated_bpm", "energy"} {
+	projection := make(map[string]json.RawMessage, 5)
+	for _, field := range []string{"key", "estimated_bpm", "energy", "waveform", "waveform_source"} {
 		value := json.RawMessage("null")
 		if found, ok := decoded[field]; ok && len(found) > 0 {
 			value = found
