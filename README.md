@@ -84,12 +84,69 @@ cd apps/juicy_spicy_flutter && flutter analyze && flutter test && flutter run
 El launcher instala la app en `~/.local/share/juicy-spicy/app` y registra
 `juicy-spicy.desktop` en el menú. La ventana se conecta sola al daemon.
 
-## MCP (7 herramientas)
+## MCP (42 herramientas)
 
-`juicy.status`, `juicy.deck.set_bpm`, `juicy.deck.play`,
-`juicy.deck.load_track`, `juicy.youtube.import`, `juicy.project.open`,
-`juicy.ai.complete`. Protocolo: JSON-RPC por línea en stdin/stdout; ver
-`examples/mcp-config.json`.
+Gateway Go con servidor MCP. Las descripciones siguientes documentan las herramientas
+expuestas por el servidor.
+
+### Estado y decks
+- `juicy.status` — estado del producto (decks, BPM, reproducción y audio).
+- `juicy.deck.play` — reproduce el deck indicado (1–2).
+- `juicy.deck.pause` — pausa el deck indicado (1–2).
+- `juicy.deck.load_track` — carga un archivo de audio local en el deck indicado.
+- `juicy.deck.set_bpm` — ajusta el BPM de un deck (60–200).
+- `juicy.deck.set_gain` — ajusta la ganancia normalizada de un deck (0..=1).
+- `juicy.deck.set_volume` — alias de `set_gain` usado por la UI (0..=1).
+- `juicy.deck.set_eq` — ajusta una banda EQ (low, mid o high).
+- `juicy.deck.cue` — lleva el cursor del deck al punto de cue.
+- `juicy.deck.sync` — sincroniza un deck con el otro.
+- `juicy.deck.vu` — devuelve el VU estéreo del deck indicado.
+
+### Mixer, hotcues, loops y efectos
+- `juicy.mixer.set_crossfader` — ajusta el crossfader (0..=1).
+- `juicy.hotcue` — dispara o asigna un hotcue del deck.
+- `juicy.hotcue.clear` — borra un hotcue del deck.
+- `juicy.loop` — activa un bucle en el deck.
+- `juicy.loop.exit` — sale del bucle activo del deck.
+- `juicy.loop.reloop` — reactiva el último bucle del deck.
+- `juicy.effect` — aplica un efecto al deck.
+- `juicy.effect.clear` — limpia los efectos del deck.
+
+### Grabación y análisis
+- `juicy.record.start` — empieza a grabar la sesión.
+- `juicy.record.stop` — detiene la grabación de la sesión.
+- `juicy.analysis.get` — devuelve el análisis BPM/energía disponible para una pista.
+- `juicy.analysis.key` — devuelve key, BPM estimado, energía y waveform de una pista.
+
+### Biblioteca y base de datos
+- `juicy.library.scan` — escanea una carpeta local y devuelve pistas con metadatos y BPM.
+- `juicy.library.search` — busca pistas por texto y carpeta.
+- `juicy.library.load` — alias de `load_track` para cargar una pista de la biblioteca.
+- `juicy.db.import_folder` — importa una carpeta de audio a la base de datos relacional.
+- `juicy.db.import_mix` — importa un archivo .mix/.jsmx a la base de datos relacional.
+- `juicy.db.query` — consulta pistas de la base de datos aplicando filtros.
+- `juicy.db.playlist.create` — crea una playlist en la base de datos.
+- `juicy.db.playlist.add` — añade una pista existente a una playlist.
+- `juicy.db.track.update` — actualiza los campos de una pista.
+- `juicy.db.folders` — lista las carpetas importadas en la base de datos.
+- `juicy.db.stats` — devuelve estadísticas de la base de datos.
+
+### Stems, proyectos, YouTube Music, configuración e IA
+- `juicy.stems.set` — configura ganancia, intensidad y activación de un stem.
+- `juicy.stems.get` — lee el estado de los stems del deck indicado.
+- `juicy.project.open` — abre un proyecto .jsmx y sus playlists .mix.
+- `juicy.project.save` — guarda el proyecto abierto y recuerda su ruta.
+- `juicy.youtube.import` — importa metadatos de una playlist de YouTube Music (sin audio).
+- `juicy.settings.get` — lee la configuración persistente del daemon.
+- `juicy.settings.set` — escribe la configuración persistente del daemon.
+- `juicy.ai.complete` — completa un prompt localmente con el proveedor mock.
+
+El servidor expone operaciones de consulta y operaciones que modifican estado.
+Los clientes deben validar los parámetros y solicitar autorización del usuario
+antes de ejecutar acciones con efectos sobre reproducción, biblioteca,
+configuración o grabación.
+
+Protocolo: JSON-RPC por línea en stdin/stdout; ver `examples/mcp-config.json`.
 
 ## Formato propio
 
